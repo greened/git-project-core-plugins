@@ -2793,6 +2793,14 @@ class WorktreePlugin(Plugin):
                             p_git, p_gitproject, p_project, clargs
                         )
 
+                        unborn = _unborn_head_refname(p_git)
+                        # A main branch on an unborn HEAD would share no
+                        # history with the remote's refs.
+                        if unborn and p_git.get_remote_refnames("origin"):
+                            raise GitProjectError(
+                                f"Cannot clone into {umbrella}, the remote has refs but no branch"
+                            )
+
                         # If the user did not ask for a bare repo, rewrite
                         # refspecs, fetch remote refs and rewrite existing
                         # refs (just main) to track the remote ref. Delete
@@ -2801,7 +2809,6 @@ class WorktreePlugin(Plugin):
                         if not bare_specified:
                             main = self._rewrite_bare_refspects(p_git)
 
-                        unborn = _unborn_head_refname(p_git)
                         if not main:
                             main = unborn or self._choose_main_branch(p_git)
 

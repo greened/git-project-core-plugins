@@ -1,0 +1,1 @@
+``clone --worktree`` of a remote that has refs but no branch, such as one with only tags, now fails with a message that says so and leaves nothing behind. Before, it added a main worktree on an unborn branch that shared no history with those refs.

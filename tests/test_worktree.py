@@ -425,6 +425,34 @@ def test_worktree_clone_empty_repository(
         assert config[f"branch.{branch}.merge"] == f"refs/heads/{branch}"
 
 
+@pytest.mark.parametrize("bare", [False, True])
+def test_worktree_clone_tag_only_repository(
+    empty_remote, tmp_path, monkeypatch, bare
+):
+    """A remote with a tag but no branch is not empty, so clone fails
+    rather than add a main worktree that shares no history with the tag.
+
+    """
+    _isolate_global_config(tmp_path, monkeypatch)
+    create_commit(
+        pygit2.Repository(str(empty_remote)), "refs/tags/v1", [], "Hello"
+    )
+
+    result = _run_git_project(
+        tmp_path,
+        "clone",
+        "--worktree",
+        *(["--bare"] if bare else []),
+        f"file://{empty_remote}",
+        str(tmp_path / "new" / "umbrella"),
+    )
+
+    assert result.returncode != 0
+    assert "the remote has refs but no branch" in result.stdout
+    assert "Traceback" not in result.stderr
+    assert not (tmp_path / "new").exists()
+
+
 def test_worktree_clone_failure_leaves_nothing(remote_repository, tmp_path):
     """A clone that fails after the bare clone removes the store and the
     umbrella's .git file, and keeps what was there before.
