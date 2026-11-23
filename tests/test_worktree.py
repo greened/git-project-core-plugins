@@ -41,6 +41,7 @@ from git_project.test_support.common import create_commit
 
 from git_project_core_plugins import Worktree, WorktreePlugin
 from git_project_core_plugins.worktree import (
+    _git_worktree_at,
     _status_paths,
     command_worktree_add,
     command_worktree_rm,
@@ -2485,6 +2486,77 @@ def test_worktree_rm_after_migrate_removes_the_stale_path_record(
         result.stdout
     )
     assert "=feat\n" not in _out("-C", top, "config", "--list", "--local")
+
+
+def _migrate_with_swapped_names(fc, script_runner):
+    """Migrate the fixture with a git worktree named topic on local-only, so
+    record topic is at git's worktree proj-topic and record local-only is at
+    git's worktree topic.
+
+    """
+    _out("-C", str(fc.top), "worktree", "add", "-q", "../topic", "local-only")
+    result = _migrate(script_runner, fc.top, "--apply")
+    assert result.success, result.stdout + result.stderr
+
+
+def _git_worktree_paths(fc):
+    return [
+        os.path.realpath(line[len("worktree ") :])
+        for line in _out(
+            "-C", str(fc.top), "worktree", "list", "--porcelain"
+        ).splitlines()
+        if line.startswith("worktree ")
+    ]
+
+
+def test_worktree_rm_after_migrate_finds_git_worktree_by_directory(
+    flat_clone, script_runner
+):
+    fc = flat_clone
+    _migrate_with_swapped_names(fc, script_runner)
+
+    result = script_runner.run(
+        ["git-project", "worktree", "rm", "-f", "topic"],
+        cwd=str(fc.top / "master"),
+    )
+
+    assert result.success, result.stdout + result.stderr
+    assert not (fc.top / "topic").exists()
+    assert os.path.realpath(fc.top / "topic") not in _git_worktree_paths(fc)
+    assert "topic" in pygit2.Repository(str(fc.top)).list_worktrees()
+    assert (fc.top / "local-only").is_dir()
+
+
+def test_worktree_rm_after_migrate_prunes_git_worktree_of_another_name(
+    flat_clone, script_runner
+):
+    fc = flat_clone
+    _migrate_with_swapped_names(fc, script_runner)
+
+    result = script_runner.run(
+        ["git-project", "worktree", "rm", "-f", "local-only"],
+        cwd=str(fc.top / "master"),
+    )
+
+    assert result.success, result.stdout + result.stderr
+    assert not (fc.top / "local-only").exists()
+    assert "topic" not in pygit2.Repository(str(fc.top)).list_worktrees()
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root reads a file whatever its mode",
+)
+def test_git_worktree_at_skips_a_broken_git_worktree(flat_clone):
+    fc = flat_clone
+    common_dir = pygit2.Repository(str(fc.top)).path
+    # With its gitdir file unreadable, libgit2 lists the worktree but cannot
+    # look it up.
+    (Path(common_dir) / "worktrees" / "feat" / "gitdir").chmod(0)
+    git = SimpleNamespace(get_git_common_dir=lambda: common_dir)
+
+    assert _git_worktree_at(git, fc.topic) == "proj-topic"
+    assert _git_worktree_at(git, fc.feature) is None
 
 
 def _unpushed(result):

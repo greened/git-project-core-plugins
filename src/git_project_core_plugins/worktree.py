@@ -620,12 +620,30 @@ def _path_sections_naming(git, project, name):
     return sections
 
 
+def _git_worktree_at(git, path):
+    """Return the name of git's worktree whose directory is path, or None."""
+    repo = pygit2.Repository(git.get_git_common_dir())
+    target = os.path.realpath(path)
+    for name in repo.list_worktrees():
+        # Skip a broken worktree so it cannot block removing another.
+        try:
+            candidate = repo.lookup_worktree(name).path
+        except (pygit2.GitError, OSError):
+            continue
+        if os.path.realpath(candidate) == target:
+            return name
+    return None
+
+
 def _moved_worktree_path(git, worktree):
     """Return the path of git's worktree of the same name as worktree when a
     directory is there and it is not the recorded path, as after a git
-    worktree move. Return None otherwise.
+    worktree move. Return None otherwise, or when some git worktree is at the
+    recorded path.
 
     """
+    if _git_worktree_at(git, worktree.path) is not None:
+        return None
     ident = worktree.get_ident()
     repo = pygit2.Repository(git.get_git_common_dir())
     if ident not in repo.list_worktrees():
@@ -658,8 +676,8 @@ def _plan_worktree_rm(git, project, clargs):
             f"{worktree.path}, set it to an absolute path to remove the "
             "worktree"
         )
-    # Worktree.rm removes the recorded path and prunes git's worktree of the
-    # same name, so the two must agree.
+    # A git worktree move leaves the record pointing at an empty path, so
+    # refuse rather than remove nothing.
     moved = _moved_worktree_path(git, worktree)
     if moved:
         raise GitProjectError(
@@ -964,7 +982,9 @@ class Worktree(ScopedConfigObject):
             getattr(self, name, None)
             for name in ("builddir", "prefix", "installdir")
         ]
-        ident = self.get_ident()
+        # migrate names a record after its branch, while git keeps the name
+        # the worktree was added under, so find git's worktree by directory.
+        git_name = _git_worktree_at(self._git, path) if path else None
         committish = self.committish
 
         # Expand the artifact paths of both sections while the worktree's keys
@@ -998,9 +1018,8 @@ class Worktree(ScopedConfigObject):
             _remove_empty_parents(Path(path), umbrella)
 
         # A plain git worktree remove prunes git's record itself.
-        repo = pygit2.Repository(self._git.get_git_common_dir())
-        if ident in repo.list_worktrees():
-            self._git.prune_worktree(ident)
+        if git_name is not None:
+            self._git.prune_worktree(git_name)
 
         project = Project.get(self._git, self._project_section)
 

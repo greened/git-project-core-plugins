@@ -1,0 +1,1 @@
+``worktree rm`` now finds git's worktree by its directory and prunes that one. ``worktree migrate`` names a record after its branch while git keeps the name the worktree was added under, so the two names can differ. Before, ``rm`` looked up git's worktree by the record's name, and then refused, or left git's worktree behind.
