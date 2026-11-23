@@ -611,6 +611,140 @@ def test_worktree_init_slash_main_branch(slash_remote, tmp_path):
     _check_slash_main_worktree(workarea, ".slash.git")
 
 
+def _init_empty_repository(path, remote, bare):
+    """Make a repository at path with no commits, whose HEAD names a branch
+    that neither init.defaultBranch nor git's own default does, and whose
+    origin is remote.
+
+    """
+    repo = pygit2.init_repository(
+        str(path), bare=bare, initial_head="elsewhere"
+    )
+    repo.remotes.create("origin", f"file://{remote}")
+
+
+@pytest.mark.parametrize("bare", [False, True])
+def test_worktree_init_empty_repository(
+    empty_remote, tmp_path, monkeypatch, bare
+):
+    _isolate_global_config(tmp_path, monkeypatch, "trunk")
+    branch = "elsewhere"
+    umbrella = tmp_path / "umbrella"
+    _init_empty_repository(
+        umbrella / ".git" if bare else umbrella, empty_remote, bare
+    )
+
+    result = _run_git_project(umbrella, "init", "--worktree")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+    check_umbrella_gitdir(umbrella, ".empty.git")
+
+    main = pygit2.Repository(str(umbrella / branch))
+    assert main.head_is_unborn
+    assert main.references["HEAD"].target == f"refs/heads/{branch}"
+
+    config = pygit2.Repository(str(umbrella / ".empty.git")).config
+    assert config["project.branch"] == branch
+    assert config[f"project.worktree.{branch}.path"] == str(umbrella / branch)
+    assert config[f"project.worktree.{branch}.committish"] == branch
+    if bare:
+        assert config[f"branch.{branch}.remote"] == "origin"
+        assert config[f"branch.{branch}.merge"] == f"refs/heads/{branch}"
+    else:
+        assert f"branch.{branch}.remote" not in config
+
+
+def _config_without_project(gitdir):
+    """Return the config of the repository at gitdir, less the project
+    section that init itself writes.
+
+    """
+    return sorted(
+        (entry.name, entry.value)
+        for entry in pygit2.Repository(str(gitdir)).config
+        if not entry.name.startswith("project.")
+    )
+
+
+@pytest.mark.parametrize(
+    "history", ["branch", "fetched branch", "tag", "local tag"]
+)
+@pytest.mark.parametrize("bare", [False, True])
+def test_worktree_init_unborn_with_history(
+    slash_remote, empty_remote, tmp_path, monkeypatch, bare, history
+):
+    """An unborn HEAD over a remote with history, fetched or not, is not an
+    empty repository, so init refuses and changes nothing.
+
+    """
+    _isolate_global_config(tmp_path, monkeypatch)
+    remote = slash_remote
+    if history in ("tag", "local tag"):
+        remote = empty_remote
+    if history == "tag":
+        create_commit(
+            pygit2.Repository(str(remote)), "refs/tags/v1", [], "Hello"
+        )
+    umbrella = tmp_path / "umbrella"
+    gitdir = umbrella / ".git"
+    _init_empty_repository(gitdir if bare else umbrella, remote, bare)
+    if history == "fetched branch":
+        pygit2.Repository(str(gitdir)).remotes["origin"].fetch()
+    if history == "local tag":
+        create_commit(
+            pygit2.Repository(str(gitdir)), "refs/tags/v1", [], "Hello"
+        )
+    config = _config_without_project(gitdir)
+    refs = sorted(pygit2.Repository(str(gitdir)).references)
+
+    result = _run_git_project(umbrella, "init", "--worktree")
+
+    assert result.returncode != 0
+    assert (
+        "HEAD is unborn but the repository or origin has history"
+        in result.stdout
+    )
+    assert "Traceback" not in result.stderr
+    assert sorted(os.listdir(umbrella)) == [".git"]
+    assert _config_without_project(gitdir) == config
+    assert sorted(pygit2.Repository(str(gitdir)).references) == refs
+
+
+def test_worktree_init_unborn_unreachable_remote(tmp_path, monkeypatch):
+    _isolate_global_config(tmp_path, monkeypatch)
+    umbrella = tmp_path / "umbrella"
+    _init_empty_repository(umbrella, tmp_path / "gone.git", bare=False)
+
+    result = _run_git_project(umbrella, "init", "--worktree")
+
+    assert result.returncode != 0
+    assert "cannot reach remote origin" in result.stdout
+    assert "Traceback" not in result.stderr
+    assert sorted(os.listdir(umbrella)) == [".git"]
+
+
+def test_worktree_init_empty_repository_untracked(
+    empty_remote, tmp_path, monkeypatch
+):
+    """An untracked file makes the working copy unclean, so init keeps it
+    rather than remove it with the rest of the working copy.
+
+    """
+    _isolate_global_config(tmp_path, monkeypatch)
+    umbrella = tmp_path / "umbrella"
+    _init_empty_repository(umbrella, empty_remote, bare=False)
+    (umbrella / "keep").write_text("keep\n")
+
+    result = _run_git_project(umbrella, "init", "--worktree")
+
+    assert result.returncode != 0
+    assert "working copy not clean" in result.stdout
+    assert "Traceback" not in result.stderr
+    assert (umbrella / "keep").read_text() == "keep\n"
+    assert (umbrella / ".git").is_dir()
+
+
 def test_choose_main_branch_no_branches(tmp_path, monkeypatch):
     pygit2.init_repository(str(tmp_path / "repo"))
     monkeypatch.chdir(tmp_path / "repo")

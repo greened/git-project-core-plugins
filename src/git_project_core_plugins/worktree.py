@@ -446,6 +446,26 @@ def _add_orphan_worktree(git, project, path, branch):
     )
 
 
+def _refuse_unborn_with_history(git, remote):
+    """Raise GitProjectError if the repository or remote has any ref."""
+    # A main branch on an unborn HEAD would share no history with those refs.
+    local = next(iter(git.iterrefnames(["refs/"])), None) is not None
+    if local or git.get_remote_refnames(remote):
+        raise GitProjectError(
+            f"Cannot initialize umbrella layout, HEAD is unborn but the repository or {remote} has history"
+        )
+
+
+def _add_unborn_main_worktree(git, project, umbrella, branch):
+    """Add the main worktree of a repository with no commits at
+    umbrella/branch, on its unborn branch.
+
+    """
+    if not project.has_item("branch"):
+        project.branch = branch
+    _add_orphan_worktree(git, project, umbrella / branch, branch)
+
+
 def _undo_umbrella_clone(made, made_dirs):
     """Remove what a failed clone --worktree made: the paths in made, then
     the directories in made_dirs, newest first, if they are empty. Report,
@@ -2799,13 +2819,8 @@ class WorktreePlugin(Plugin):
                         write_umbrella_gitdir(umbrella, Path(path).name)
 
                         if unborn:
-                            if not p_project.has_item("branch"):
-                                p_project.branch = main_branch
-                            _add_orphan_worktree(
-                                p_git,
-                                p_project,
-                                umbrella / main_branch,
-                                main_branch,
+                            _add_unborn_main_worktree(
+                                p_git, p_project, umbrella, main_branch
                             )
                         else:
                             # Detach HEAD so we can worktree main.
@@ -2878,7 +2893,10 @@ class WorktreePlugin(Plugin):
                                 f"Cannot initialize umbrella layout, {newgitdir} already exists"
                             )
 
-                    main = self._choose_main_branch(p_git)
+                    unborn = _unborn_head_refname(p_git)
+                    if unborn:
+                        _refuse_unborn_with_history(p_git, remote)
+                    main = unborn or self._choose_main_branch(p_git)
 
                     # If it's not already, convert the current workarea to a bare repository.
                     if not p_git.is_bare_repository():
@@ -2900,7 +2918,9 @@ class WorktreePlugin(Plugin):
                         # don't come back. If we detach later, files will be
                         # checkout out.
                         p_git.config.set_item("core", "bare", "true")
-                        p_git.detach_head()
+                        # An unborn HEAD has no commit to detach to.
+                        if not unborn:
+                            p_git.detach_head()
 
                         # Remove everything except .git.
                         for filename in os.listdir(workarea_root):
@@ -2958,14 +2978,22 @@ class WorktreePlugin(Plugin):
                         newmain = self._rewrite_bare_refspects(p_git)
                         assert newmain == main
 
-                    self._setup_main_worktree(
-                        main,
-                        p_git,
-                        p_gitproject,
-                        p_project,
-                        workarea_root,
-                        clargs,
-                    )
+                    if unborn:
+                        _add_unborn_main_worktree(
+                            p_git,
+                            p_project,
+                            workarea_root,
+                            p_git.refname_to_branch_name(main),
+                        )
+                    else:
+                        self._setup_main_worktree(
+                            main,
+                            p_git,
+                            p_gitproject,
+                            p_project,
+                            workarea_root,
+                            clargs,
+                        )
 
             init_parser.set_defaults(func=worktree_command_init)
 
