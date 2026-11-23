@@ -911,6 +911,49 @@ def test_multirepo_add_and_rm(mr):
         _assert_untouched(member.store)
 
 
+def test_multirepo_add_flattens_slash(mr):
+    members = _members(mr, "alpha", "beta")
+
+    result = mr.run("multirepo", "tools", "worktree", "add", "release/2")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    for member in members.values():
+        assert (member.root / "release-2").is_dir()
+        assert not (member.root / "release").exists()
+        state = _state(member.store, "release-2")
+        assert state.record["committish"] == "release/2"
+        assert state.record["multirepo"] == "tools"
+    assert result.stdout.count("undo: worktree rm release-2") == 2
+
+
+def test_multirepo_rm_legacy_nested_worktree(mr):
+    members = _members(mr, "alpha", "beta")
+    paths = {}
+    for name, member in members.items():
+        _git("--git-dir", str(member.store), "branch", "release/1", "master")
+        paths[name] = Path(
+            common.make_nested_worktree(
+                member.store,
+                member.root.resolve(),
+                "release/1",
+                "1",
+                multirepo="tools",
+                branchcreated=True,
+            )
+        )
+
+    result = mr.run("mr", "tools", "worktree", "rm", "1")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name, member in members.items():
+        assert not paths[name].exists()
+        state = _state(member.store, "1")
+        assert state.record == {}
+        assert not state.worktree
+        repo = pygit2.Repository(str(member.store))
+        assert repo.branches.local.get("release/1") is None
+
+
 def test_multirepo_add_after_double_dash_records_the_set(mr):
     members = _members(mr, "alpha", "beta")
 

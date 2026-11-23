@@ -520,7 +520,7 @@ def test_worktree_clone_failure_removes_slash_branch_worktree(
     tmp_path, monkeypatch
 ):
     """With umbrella/feature already there, a failed add of the main
-    worktree at umbrella/feature/x removes x and keeps feature.
+    worktree at umbrella/feature-x removes feature-x and keeps feature.
 
     """
     empty_remote = _make_empty_remote(tmp_path, "feature/x")
@@ -598,19 +598,20 @@ def slash_remote(tmp_path):
 
 
 def _check_slash_main_worktree(umbrella, store):
-    """Check that umbrella/release/1 is the main worktree, on release/1."""
-    main = pygit2.Repository(str(umbrella / "release" / "1"))
+    """Check that umbrella/release-1 is the main worktree, on release/1."""
+    main = pygit2.Repository(str(umbrella / "release-1"))
     assert main.head.name == "refs/heads/release/1"
+    assert not (umbrella / "release").exists()
 
     repo = pygit2.Repository(str(umbrella / store))
     assert sorted(repo.branches.local) == ["release/1"]
-    assert repo.list_worktrees() == ["1"]
+    assert repo.list_worktrees() == ["release-1"]
 
     config = repo.config
-    path = str(umbrella / "release" / "1")
-    assert config["project.worktree.1.path"] == path
-    assert config["project.worktree.1.committish"] == "release/1"
-    assert "project.worktree.1.branchcreated" not in config
+    path = str(umbrella / "release-1")
+    assert config["project.worktree.release-1.path"] == path
+    assert config["project.worktree.release-1.committish"] == "release/1"
+    assert "project.worktree.release-1.branchcreated" not in config
 
 
 @pytest.mark.parametrize("bare", [False, True])
@@ -639,15 +640,13 @@ def test_worktree_init_slash_main_branch(slash_remote, tmp_path):
     _check_slash_main_worktree(workarea, ".slash.git")
 
 
-def _init_empty_repository(path, remote, bare):
-    """Make a repository at path with no commits, whose HEAD names a branch
-    that neither init.defaultBranch nor git's own default does, and whose
-    origin is remote.
+def _init_empty_repository(path, remote, bare, head="elsewhere"):
+    """Make a repository at path with no commits, whose HEAD names head, by
+    default a branch that neither init.defaultBranch nor git's own default
+    does, and whose origin is remote.
 
     """
-    repo = pygit2.init_repository(
-        str(path), bare=bare, initial_head="elsewhere"
-    )
+    repo = pygit2.init_repository(str(path), bare=bare, initial_head=head)
     repo.remotes.create("origin", f"file://{remote}")
 
 
@@ -681,6 +680,52 @@ def test_worktree_init_empty_repository(
         assert config[f"branch.{branch}.merge"] == f"refs/heads/{branch}"
     else:
         assert f"branch.{branch}.remote" not in config
+
+
+def _check_unborn_slash_main_worktree(umbrella, store):
+    """Check that umbrella/feature-x is the main worktree, on the unborn
+    branch feature/x.
+
+    """
+    main = pygit2.Repository(str(umbrella / "feature-x"))
+    assert main.head_is_unborn
+    assert main.references["HEAD"].target == "refs/heads/feature/x"
+    assert not (umbrella / "feature").exists()
+
+    config = pygit2.Repository(str(umbrella / store)).config
+    path = str(umbrella / "feature-x")
+    assert config["project.worktree.feature-x.path"] == path
+    assert config["project.worktree.feature-x.committish"] == "feature/x"
+
+
+def test_worktree_clone_empty_repository_slash_branch(tmp_path, monkeypatch):
+    empty_remote = _make_empty_remote(tmp_path, "feature/x")
+    _isolate_global_config(tmp_path, monkeypatch)
+    umbrella = tmp_path / "umbrella"
+
+    result = _run_git_project(
+        tmp_path,
+        "clone",
+        "--worktree",
+        f"file://{empty_remote}",
+        str(umbrella),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    _check_unborn_slash_main_worktree(umbrella, ".empty.git")
+
+
+def test_worktree_init_empty_repository_slash_branch(
+    empty_remote, tmp_path, monkeypatch
+):
+    _isolate_global_config(tmp_path, monkeypatch)
+    umbrella = tmp_path / "umbrella"
+    _init_empty_repository(umbrella, empty_remote, False, "feature/x")
+
+    result = _run_git_project(umbrella, "init", "--worktree")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    _check_unborn_slash_main_worktree(umbrella, ".empty.git")
 
 
 def _config_without_project(gitdir):
@@ -1252,6 +1297,180 @@ def test_worktree_add_umbrella_committish_wins(
     )
 
     assert repo.references["refs/heads/topic"].target == pushed
+
+
+@pytest.mark.parametrize("cwd", ["", "master"])
+def test_worktree_add_umbrella_flattens_slash(
+    git_project_runner, remote_repository, cwd
+):
+    u = _umbrella(git_project_runner, remote_repository)
+    git_project_runner.chdir(u.top / cwd)
+
+    git_project_runner.run(".*", "", "worktree", "add", "release/1")
+
+    path = u.top / "release-1"
+    assert pygit2.Repository(str(path)).head.name == "refs/heads/release/1"
+    assert not (u.top / "release").exists()
+    repo = pygit2.Repository(str(u.store))
+    assert "release-1" in repo.list_worktrees()
+    assert repo.config["project.worktree.release-1.path"] == str(path)
+    assert repo.config["project.worktree.release-1.committish"] == "release/1"
+
+
+def test_worktree_add_umbrella_check_flattens_slash(
+    git_project_runner, remote_repository
+):
+    u = _umbrella(git_project_runner, remote_repository)
+
+    git_project_runner.run(
+        re.escape(f"Would add worktree release-1 at {u.top / 'release-1'} "),
+        "",
+        "worktree",
+        "add",
+        "--check",
+        "release/1",
+    )
+
+    assert not (u.top / "release-1").exists()
+
+
+def test_worktree_add_umbrella_dotdot_path_keeps_slash(
+    git_project_runner, remote_repository
+):
+    u = _umbrella(git_project_runner, remote_repository)
+    git_project_runner.chdir(u.master)
+
+    git_project_runner.run(".*", "", "worktree", "add", "../user/topic")
+
+    assert (u.top / "user" / "topic").is_dir()
+    assert not (u.top / "user-topic").exists()
+    config = pygit2.Repository(str(u.store)).config
+    assert config["project.worktree.topic.committish"] == "user/topic"
+
+
+def _umbrella_state(u):
+    """Return the refs, the config file, git's worktrees and the umbrella's
+    entries, which a refused add must leave alone.
+
+    """
+    repo = pygit2.Repository(str(u.store))
+    refs = sorted(
+        (name, str(repo.references[name].target)) for name in repo.references
+    )
+    return (
+        refs,
+        (u.store / "config").read_text(),
+        sorted(repo.list_worktrees()),
+        sorted(os.listdir(u.top)),
+    )
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [("a/b", "a-b"), ("a-b", "a/b")],
+    ids=["slash-first", "dash-first"],
+)
+def test_worktree_add_umbrella_refuses_flat_name_clash(
+    git_project_runner, remote_repository, first, second
+):
+    u = _umbrella(git_project_runner, remote_repository)
+    git_project_runner.run(".*", "", "worktree", "add", first)
+    before = _umbrella_state(u)
+
+    git_project_runner.expect_fail = True
+    git_project_runner.run(
+        re.escape(
+            f"Cannot add {second} as worktree a-b, already the name of the "
+            f"worktree on {first}. Worktree names turn each '/' into '-'"
+        ),
+        "",
+        "worktree",
+        "add",
+        second,
+    )
+
+    assert _umbrella_state(u) == before
+
+
+def _legacy_release_1(u):
+    """Make release/1 a worktree as git-project once added it, at
+    top/release/1 with the record name 1.
+
+    """
+    _out("--git-dir", str(u.store), "branch", "release/1", "master")
+    return Path(common.make_nested_worktree(u.store, u.top, "release/1", "1"))
+
+
+def _config_names(repo, prefix):
+    return [
+        entry.name for entry in repo.config if entry.name.startswith(prefix)
+    ]
+
+
+def test_worktree_rm_legacy_nested_worktree(
+    git_project_runner, remote_repository
+):
+    u = _umbrella(git_project_runner, remote_repository)
+    path = _legacy_release_1(u)
+
+    git_project_runner.run(".*", "", "worktree", "rm", "-f", "1")
+
+    assert not path.exists()
+    repo = pygit2.Repository(str(u.store))
+    assert "1" not in repo.list_worktrees()
+    assert _config_names(repo, "project.worktree.1.") == []
+    assert _config_names(repo, f"project.worktreepath.{path}.") == []
+
+
+def test_worktree_legacy_nested_worktree_found_by_path(
+    git_project_runner, remote_repository
+):
+    u = _umbrella(git_project_runner, remote_repository)
+    path = _legacy_release_1(u)
+    os.chdir(path)
+    git = git_project.Git()
+    project = git_project.Project.get(git, "project")
+
+    worktree = Worktree.get_by_path(git, project, str(path))
+
+    assert worktree.get_ident() == "1"
+
+
+def test_worktree_legacy_nested_worktree_scopes_run(
+    git_project_runner, remote_repository
+):
+    u = _umbrella(git_project_runner, remote_repository)
+    path = _legacy_release_1(u)
+    git_project_runner.run(
+        ".*", "", "add", "run", "show", "echo worktree={worktree}"
+    )
+    (path / "sub").mkdir()
+    git_project_runner.chdir(path / "sub")
+
+    git_project_runner.run(r"^echo worktree=1$", "", "run", "show")
+
+
+def test_worktree_add_beside_legacy_nested_worktree(
+    git_project_runner, remote_repository
+):
+    u = _umbrella(git_project_runner, remote_repository)
+    _legacy_release_1(u)
+
+    git_project_runner.run(".*", "", "worktree", "add", "release/2")
+
+    assert (u.top / "release-2").is_dir()
+    assert not (u.top / "release" / "2").exists()
+
+    before = _umbrella_state(u)
+    git_project_runner.expect_fail = True
+    git_project_runner.run(
+        "Branch release/1 is already checked out",
+        "",
+        "worktree",
+        "add",
+        "release/1",
+    )
+    assert _umbrella_state(u) == before
 
 
 @pytest.mark.parametrize("cwd", ["", "master"])

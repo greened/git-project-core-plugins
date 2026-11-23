@@ -21,6 +21,7 @@
 # You should have received a copy of the GNU Affero General Public License along
 # with git-project. If not, see <https://www.gnu.org/licenses/>.
 
+import subprocess
 from io import StringIO
 
 
@@ -39,3 +40,33 @@ def check_args(actual_parser, expected):
 
         for name in expected:
             assert name in buf.getvalue()
+
+
+def make_nested_worktree(
+    store, umbrella, branch, name, multirepo=None, branchcreated=False
+):
+    """Add a worktree for the existing branch at umbrella/branch, with
+    the record name name, as git-project did before it flattened worktree
+    names. Git names its admin entry after the last component of branch.
+
+    """
+    path = str(umbrella / branch)
+
+    def git(*args):
+        subprocess.run(
+            ["git", "--git-dir", str(store), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+        )
+
+    git("worktree", "add", "--quiet", path, branch)
+    section = f"project.worktree.{name}"
+    git("config", f"{section}.path", path)
+    git("config", f"{section}.committish", branch)
+    if branchcreated:
+        git("config", f"{section}.branchcreated", "true")
+    if multirepo is not None:
+        git("config", f"{section}.multirepo", multirepo)
+    git("config", f"project.worktreepath.{path}.worktree", name)
+    return path

@@ -64,6 +64,7 @@ from git_project_core_plugins.worktree import (
     branch_name_for_path,
     default_branch_point,
     umbrella_of_store,
+    umbrella_worktree_name,
 )
 
 # No dots, so a subsection such as repo.<name> splits one way only.
@@ -688,6 +689,9 @@ def _options(args):
 
 def _child_path(umbrella, path):
     """Return the path a child at umbrella gives worktree add's <path>."""
+    name = umbrella_worktree_name(path)
+    if name is not None:
+        return umbrella / name
     path = Path(path).expanduser()
     if not path.is_absolute():
         path = umbrella / path
@@ -701,7 +705,7 @@ def _record_values(store, ns, name, key):
 
 def _describe_add(resolution, ns, add_args, task):
     """Say how to undo a successful add, or what a failed one left."""
-    name = Path(add_args.path).name
+    name = umbrella_worktree_name(add_args.path) or Path(add_args.path).name
     try:
         if task.ok():
             created = _record_values(

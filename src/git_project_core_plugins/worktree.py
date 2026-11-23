@@ -165,6 +165,28 @@ def branch_name_for_path(path):
     return branch
 
 
+def flat_worktree_name(branch):
+    """Return the worktree name for branch, with each '/' turned into '-'.
+    In the umbrella layout it also names the worktree's directory.
+
+    """
+    return branch.replace("/", "-")
+
+
+def umbrella_worktree_name(path):
+    """Return the worktree name, and directory in the umbrella, that worktree
+    add derives from <name-or-path>. Return None when the path is absolute or
+    starts with '..', since it is then used as given.
+
+    """
+    given = Path(path).expanduser()
+    if given.is_absolute() or not given.parts or given.parts[0] == "..":
+        return None
+    # git-project picks this directory, so flatten it as migrate does and no
+    # worktree sits inside another.
+    return flat_worktree_name(branch_name_for_path(path))
+
+
 def default_branch_point(git, project_section):
     """Return the refname worktree add branches from when it is given no
     committish: HEAD's, or from the umbrella, the project branch's if there
@@ -196,9 +218,15 @@ def get_name_branch_path_and_refname(git, project, clargs):
     if not getattr(clargs, "path", None):
         raise GitProjectError("worktree add requires a path")
 
-    name = str(Path(clargs.path).name)
     branch = branch_name_for_path(clargs.path)
-    path = normalize_path(git, clargs.path)
+    umbrella = get_umbrella_dir(git)
+    flat = umbrella_worktree_name(clargs.path)
+    if umbrella is not None and flat is not None:
+        name = flat
+        path = str(umbrella / name)
+    else:
+        name = str(Path(clargs.path).name)
+        path = normalize_path(git, clargs.path)
     if hasattr(clargs, "committish") and clargs.committish:
         # A committish may resolve to a commit with no ref (bare SHA);
         # committish_to_refname would fail there, so fall back to the
@@ -209,6 +237,35 @@ def get_name_branch_path_and_refname(git, project, clargs):
         refname = default_branch_point(git, project.get_section())
 
     return name, branch, path, refname
+
+
+def _refuse_flat_name_clash(git, project, given, name, path, branch):
+    """Raise GitProjectError if worktree name, derived from <name-or-path>
+    given, would share a directory or record with another worktree.
+
+    """
+    section = project.get_section()
+    held = git.config.get_item(f"{section}.worktree.{name}", "committish")
+    if held is not None and held != branch:
+        # Adding a-b while a/b holds the name, or a/b while a-b does.
+        if name != Path(given).name or (
+            "/" in held and flat_worktree_name(held) == name
+        ):
+            raise GitProjectError(
+                f"Cannot add {given} as worktree {name}, already the name of "
+                f"the worktree on {held}. Worktree names turn each '/' into '-'"
+            )
+    if name != Path(given).name and held is None:
+        if Worktree.exists(git, section, Worktree.subsection(), name):
+            raise GitProjectError(
+                f"Cannot add {given} as worktree {name}, already the name of "
+                f"another worktree. Worktree names turn each '/' into '-'"
+            )
+        if os.path.lexists(path):
+            raise GitProjectError(
+                f"Cannot add {given} as worktree {name}, {path} already "
+                f"exists. Worktree names turn each '/' into '-'"
+            )
 
 
 @dataclass
@@ -259,6 +316,11 @@ def _plan_worktree_add(git, project, clargs, path_branch=None):
         git.branch_name_to_refname(branch)
     ):
         raise GitProjectError(f"{branch} is not a valid branch name")
+
+    if get_umbrella_dir(git) is not None and umbrella_worktree_name(
+        clargs.path
+    ):
+        _refuse_flat_name_clash(git, project, clargs.path, name, path, branch)
 
     if os.path.lexists(path):
         raise GitProjectError(f"Worktree path {path} already exists")
@@ -456,13 +518,15 @@ def _refuse_unborn_with_history(git, remote, message):
 
 
 def _add_unborn_main_worktree(git, project, umbrella, branch):
-    """Add the main worktree of a repository with no commits at
-    umbrella/branch, on its unborn branch.
+    """Add the main worktree of a repository with no commits in the
+    umbrella, in the flat directory for branch, on its unborn branch.
 
     """
     if not project.has_item("branch"):
         project.branch = branch
-    _add_orphan_worktree(git, project, umbrella / branch, branch)
+    _add_orphan_worktree(
+        git, project, umbrella / flat_worktree_name(branch), branch
+    )
 
 
 def _undo_umbrella_clone(made, made_dirs):
@@ -1034,10 +1098,6 @@ def _parse_worktree_list(output):
     return records
 
 
-def _migrate_dir_name(branch):
-    return branch.replace("/", "-")
-
-
 def _status(path):
     """Return the porcelain status of the worktree at path, or None when git
     fails. The precheck and verify share it, so both agree on clean.
@@ -1460,7 +1520,7 @@ def _plan_migration(git, project):
         return plan
     store_name = plan.store_new.name
 
-    worktrees = [(top, main_branch, _migrate_dir_name(main_branch))]
+    worktrees = [(top, main_branch, flat_worktree_name(main_branch))]
     prefix = f"{top.name}-"
     for record in records[1:]:
         path = Path(record["worktree"]).resolve()
@@ -1468,7 +1528,7 @@ def _plan_migration(git, project):
         if path.name.startswith(prefix) and len(path.name) > len(prefix):
             dirname = path.name[len(prefix) :]
         else:
-            dirname = _migrate_dir_name(branch)
+            dirname = flat_worktree_name(branch)
         worktrees.append((path, branch, dirname))
 
     dirnames: set[str] = set()
@@ -2197,10 +2257,15 @@ class WorktreePlugin(Plugin):
       git <project> worktree migrate [--apply]
 
     ``worktree add`` creates a worktree at <name-or-path> and checks out a
-    branch in it. The worktree's name is the last component of <name-or-path>.
-    The branch is named after <name-or-path>: a simple name gives a branch of
-    that name, and a relative path such as ``../user/topic`` gives
-    ``user/topic``, the part after any ``..``. That branch is created at
+    branch in it. In the umbrella layout, a relative <name-or-path> that does
+    not start with ``..`` gives a worktree directory and name with each ``/``
+    turned into ``-``, as ``worktree migrate`` does, so ``release/1`` goes in
+    ``release-1``. Otherwise the worktree's name is the last component of
+    <name-or-path>. A worktree that an older git-project added in a nested
+    directory keeps that directory and its record name. The branch is named
+    after <name-or-path>: a simple name gives a branch of that name, and a
+    relative path such as ``../user/topic`` gives ``user/topic``, the part
+    after any ``..``. That branch is created at
     <committish>, or at HEAD (the project branch, if there is one, when run
     outside any worktree in the umbrella layout), when it does not exist yet.
     An existing branch is checked out as it is, and <committish> is then
@@ -2727,7 +2792,7 @@ class WorktreePlugin(Plugin):
         # Set up a main worktree.
         main_branch = p_git.refname_to_branch_name(main)
 
-        main_path = path / main_branch
+        main_path = path / flat_worktree_name(main_branch)
         clargs.committish = main_branch
         clargs.path = str(main_path)
 
@@ -2812,15 +2877,9 @@ class WorktreePlugin(Plugin):
                             main = unborn or self._choose_main_branch(p_git)
 
                         main_branch = p_git.refname_to_branch_name(main)
-                        main_top = None
-                        directory = umbrella / main_branch
-                        while directory != umbrella and not os.path.lexists(
-                            directory
-                        ):
-                            main_top = directory
-                            directory = directory.parent
-                        if main_top is not None:
-                            made.append(main_top)
+                        main_path = umbrella / flat_worktree_name(main_branch)
+                        if not os.path.lexists(main_path):
+                            made.append(main_path)
 
                         write_umbrella_gitdir(umbrella, Path(path).name)
 
