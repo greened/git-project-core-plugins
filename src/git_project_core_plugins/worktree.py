@@ -446,14 +446,13 @@ def _add_orphan_worktree(git, project, path, branch):
     )
 
 
-def _refuse_unborn_with_history(git, remote):
-    """Raise GitProjectError if the repository or remote has any ref."""
+def _refuse_unborn_with_history(git, remote, message):
+    """Raise GitProjectError with message if the repository or remote has
+    any ref."""
     # A main branch on an unborn HEAD would share no history with those refs.
     local = next(iter(git.iterrefnames(["refs/"])), None) is not None
     if local or git.get_remote_refnames(remote):
-        raise GitProjectError(
-            f"Cannot initialize umbrella layout, HEAD is unborn but the repository or {remote} has history"
-        )
+        raise GitProjectError(message)
 
 
 def _add_unborn_main_worktree(git, project, umbrella, branch):
@@ -2794,11 +2793,11 @@ class WorktreePlugin(Plugin):
                         )
 
                         unborn = _unborn_head_refname(p_git)
-                        # A main branch on an unborn HEAD would share no
-                        # history with the remote's refs.
-                        if unborn and p_git.get_remote_refnames("origin"):
-                            raise GitProjectError(
-                                f"Cannot clone into {umbrella}, the remote has refs but no branch"
+                        if unborn:
+                            _refuse_unborn_with_history(
+                                p_git,
+                                "origin",
+                                f"Cannot clone into {umbrella}, the remote has refs but no branch",
                             )
 
                         # If the user did not ask for a bare repo, rewrite
@@ -2902,7 +2901,11 @@ class WorktreePlugin(Plugin):
 
                     unborn = _unborn_head_refname(p_git)
                     if unborn:
-                        _refuse_unborn_with_history(p_git, remote)
+                        _refuse_unborn_with_history(
+                            p_git,
+                            remote,
+                            f"Cannot initialize umbrella layout, HEAD is unborn but the repository or {remote} has history",
+                        )
                     main = unborn or self._choose_main_branch(p_git)
 
                     # If it's not already, convert the current workarea to a bare repository.
