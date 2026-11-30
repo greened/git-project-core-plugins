@@ -1416,10 +1416,26 @@ def test_worktree_rm_legacy_nested_worktree(
     git_project_runner.run(".*", "", "worktree", "rm", "-f", "1")
 
     assert not path.exists()
+    assert not path.parent.exists()
+    assert u.top.is_dir()
     repo = pygit2.Repository(str(u.store))
     assert "1" not in repo.list_worktrees()
     assert _config_names(repo, "project.worktree.1.") == []
     assert _config_names(repo, f"project.worktreepath.{path}.") == []
+
+
+def test_worktree_rm_legacy_nested_worktree_keeps_shared_parent(
+    git_project_runner, remote_repository
+):
+    u = _umbrella(git_project_runner, remote_repository)
+    path = _legacy_release_1(u)
+    _out("--git-dir", str(u.store), "branch", "release/2", "master")
+    other = Path(common.make_nested_worktree(u.store, u.top, "release/2", "2"))
+
+    git_project_runner.run(".*", "", "worktree", "rm", "-f", "1")
+
+    assert not path.exists()
+    assert other.is_dir()
 
 
 def test_worktree_legacy_nested_worktree_found_by_path(

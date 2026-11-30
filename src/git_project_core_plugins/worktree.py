@@ -130,6 +130,22 @@ def get_umbrella_dir(git):
     return umbrella_of_store(Path(git.get_git_common_dir()).resolve())
 
 
+def _remove_empty_parents(path: Path, top: Path):
+    """Remove each directory between path and top, top excluded, that is
+    empty, stopping at the first that is not.
+
+    """
+    top = top.resolve()
+    first = Path(path).parent.resolve()
+    for parent in [first, *first.parents]:
+        if parent == top or not parent.is_relative_to(top):
+            break
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+
+
 def umbrella_of_store(store: Path):
     """Return the umbrella that holds the resolved store, or None when the
     store is not in the umbrella layout.
@@ -975,6 +991,11 @@ class Worktree(ScopedConfigObject):
         for tree in [path, *trees]:
             if tree:
                 shutil.rmtree(tree, ignore_errors=True)
+
+        # A nested worktree would leave its parent directories behind.
+        umbrella = get_umbrella_dir(self._git)
+        if path and umbrella is not None:
+            _remove_empty_parents(Path(path), umbrella)
 
         # A plain git worktree remove prunes git's record itself.
         repo = pygit2.Repository(self._git.get_git_common_dir())
