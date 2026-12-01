@@ -53,6 +53,7 @@ from git_project_core_plugins.artifact import (
 )
 from git_project_core_plugins.common import (
     _GIT_REDIRECT_VARS,
+    _IN_PROGRESS,
     add_plugin_version_argument,
 )
 
@@ -1044,18 +1045,6 @@ class Worktree(ScopedConfigObject):
 # worktree migrate
 
 _MIGRATE_MANIFEST = "git-project-migrate.json"
-
-# Files and directories git leaves in a gitdir while an operation is under
-# way. Moving a worktree in that state can strand the operation.
-_IN_PROGRESS = (
-    "MERGE_HEAD",
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "BISECT_LOG",
-    "rebase-merge",
-    "rebase-apply",
-    "sequencer",
-)
 
 _REFS_FORMAT = "--format=%(objectname) %(refname)"
 

@@ -72,6 +72,7 @@ config = "git_project_core_plugins.config:ConfigPlugin"
 help = "git_project_core_plugins.help:HelpPlugin"
 init = "git_project_core_plugins.init:InitPlugin"
 multirepo = "git_project_core_plugins.multirepo:MultirepoPlugin"
+restack = "git_project_core_plugins.restack:RestackPlugin"
 set = "git_project_core_plugins.multirepo:SetPlugin"
 worktree = "git_project_core_plugins.worktree:WorktreePlugin"
 

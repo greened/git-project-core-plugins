@@ -1,0 +1,1785 @@
+#!/usr/bin/env python3
+#
+# SPDX-FileCopyrightText: 2020-present David A. Greene <dag@obbligato.org>
+
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Copyright 2026 David A. Greene
+
+# This file is part of git-project
+
+# git-project is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License as published by the Free
+# Software Foundation, either version 3 of the License, or (at your option) any
+# later version.
+
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+# details.
+
+# You should have received a copy of the GNU Affero General Public License along
+# with git-project. If not, see <https://www.gnu.org/licenses/>.
+
+import datetime
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import git_project
+import pytest
+
+import git_project_core_plugins.restack as restack
+
+# The installed program, so the tests run what a user runs.
+EXE = str(Path(sys.executable).parent / "git-project")
+
+
+def _git(*args, cwd, check=True):
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=check,
+    )
+
+
+class _Repo:
+    """A clone of a bare remote, with helpers to build a stack in it."""
+
+    def __init__(self, base, branch="main", project=True):
+        self.base = base
+        self.remote = base / "remote.git"
+        self.path = base / "repo"
+        self.main = branch
+        _git("init", "-q", "--bare", "-b", branch, str(self.remote), cwd=base)
+        _git("init", "-q", "-b", branch, str(self.path), cwd=base)
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+        if project:
+            self.git("config", "project.branch", branch)
+            self.git("config", "project.remote", "origin")
+        self.git("remote", "add", "origin", str(self.remote))
+        self.commit("main.txt", "main\n", "main 1")
+        self.git("push", "-q", "-u", "origin", branch)
+
+    @property
+    def state_dir(self):
+        return self.path / ".git" / "project-restack"
+
+    @property
+    def state_file(self):
+        return self.state_dir / "state.json"
+
+    def state(self):
+        return json.loads(self.state_file.read_text())
+
+    def write_state(self, state):
+        self.state_file.write_text(json.dumps(state))
+
+    def history(self):
+        files = sorted((self.state_dir / "history").glob("*.json"))
+        return [json.loads(f.read_text()) for f in files]
+
+    def git(self, *args, cwd=None, check=True):
+        return _git(*args, cwd=cwd or self.path, check=check)
+
+    def out(self, *args, cwd=None):
+        return self.git(*args, cwd=cwd).stdout.strip()
+
+    def commit(self, name, text, message, cwd=None):
+        cwd = cwd or self.path
+        (Path(cwd) / name).write_text(text)
+        self.git("add", name, cwd=cwd)
+        self.git("commit", "-q", "-m", message, cwd=cwd)
+        return self.out("rev-parse", "HEAD", cwd=cwd)
+
+    def tip(self, branch):
+        return self.out("rev-parse", f"refs/heads/{branch}")
+
+    def worktree(self, branch):
+        path = self.base / f"wt-{branch.replace('/', '-')}"
+        self.git("worktree", "add", "-q", str(path), branch)
+        return path
+
+    def branch(self, name, start, files=(), worktree=True):
+        """Make branch name at start with one commit per file, each holding
+        its own name. Return the worktree path, or None without one.
+
+        """
+        self.git("branch", name, start)
+        if not files and not worktree:
+            return None
+        path = self.worktree(name)
+        for item in files:
+            file, text = item if isinstance(item, tuple) else (item, None)
+            text = f"{file}\n" if text is None else text
+            self.commit(file, text, f"{name}: {file}", cwd=path)
+        if not worktree:
+            self.git("worktree", "remove", str(path))
+            return None
+        return path
+
+    def advance_main(self, name="main2.txt", text="more\n"):
+        self.commit(name, text, f"main: {name}")
+        self.git("push", "-q", "origin", self.main)
+
+    def refs(self):
+        return self.out("for-each-ref", "--format=%(objectname) %(refname)")
+
+    def run(self, *args, cwd=None):
+        return subprocess.run(
+            [EXE, "restack", *args],
+            cwd=cwd or self.path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+
+    def log(self, branch, base="main"):
+        return self.out("log", "--format=%s", f"{base}..{branch}").split("\n")
+
+    def on(self, branch, base="main"):
+        """Return whether branch sits on base's tip."""
+        return self.out("merge-base", branch, base) == self.tip(base)
+
+    def recovery_refs(self):
+        return self.out(
+            "for-each-ref", "--format=%(refname)", "refs/project-restack/"
+        ).split()
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_EDITOR", "true")
+    return _Repo(tmp_path.resolve())
+
+
+def _linear(repo, advance=True):
+    """main <- A <- B <- C, each in a worktree. Then main moves."""
+    paths = SimpleNamespace()
+    paths.A = repo.branch("A", "main", ["a.txt"])
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    if advance:
+        repo.advance_main()
+    return paths
+
+
+def _amended(repo, conflict=False):
+    """main <- A <- B <- C, each in a worktree, then A amended. With
+    conflict, B also edits a.txt, so it conflicts with the amend.
+
+    """
+    paths = SimpleNamespace()
+    paths.A = repo.branch("A", "main", ["a.txt"])
+    files = [("a.txt", "a.txt\nb\n")] if conflict else []
+    paths.B = repo.branch("B", "A", [*files, "b.txt"])
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    (paths.A / "a.txt").write_text("A2\n")
+    repo.git("commit", "-q", "-a", "--amend", "--no-edit", cwd=paths.A)
+    return paths
+
+
+def _conflict_on_c(repo):
+    """The linear stack, with C editing main.txt as main does, so C
+    conflicts.
+
+    """
+    paths = SimpleNamespace()
+    paths.A = repo.branch("A", "main", ["a.txt"])
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    paths.C = repo.branch("C", "B", [("main.txt", "C\n")])
+    repo.advance_main("main.txt", "main\nmore\n")
+    return paths
+
+
+def _resolve(repo, path, name, text):
+    (path / name).write_text(text)
+    repo.git("add", name, cwd=path)
+
+
+def _output(result):
+    return result.stdout + result.stderr
+
+
+def _fail_hook(repo, branch, log=None):
+    """Make the postmove hook fail for branch, logging every run to log."""
+    command = f'[ "$GIT_PROJECT_RESTACK_BRANCH" != {branch} ]'
+    if log is not None:
+        command = (
+            f'echo "$GIT_PROJECT_RESTACK_BRANCH" >> {log} && '
+            f"{{ [ -e {log}.ok ] || {command}; }}"
+        )
+    repo.git("config", "project.restack.postmove", command)
+
+
+def _clargs(**kwargs):
+    values = {
+        "target": None,
+        "onto": None,
+        "upstream": None,
+        "exec_cmd": None,
+        "drop": [],
+        "not_rewritten": [],
+        "tree": False,
+        "autosquash": False,
+        "dry_run": False,
+        "no_hook": False,
+        "check": False,
+        "continue_": False,
+        "skip": False,
+        "abort": False,
+        "branch": None,
+    }
+    values.update(kwargs)
+    return SimpleNamespace(**values)
+
+
+def _in_process(monkeypatch, cwd, **kwargs):
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(sys, "argv", [EXE])
+    git = git_project.Git()
+    project = git_project.Project.get(git, "project", set_defaults=False)
+    return restack.command_restack(git, None, project, _clargs(**kwargs))
+
+
+# A linear stack
+
+
+def test_linear_restack(repo):
+    paths = _linear(repo)
+    old = {name: repo.tip(name) for name in "ABC"}
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.on("A")
+    assert repo.log("C") == ["C: c.txt", "B: b.txt", "A: a.txt"]
+    for name in "ABC":
+        path = getattr(paths, name)
+        head = repo.out("symbolic-ref", "HEAD", cwd=path)
+        assert head == f"refs/heads/{name}"
+        assert repo.tip(name) != old[name]
+        assert repo.out("status", "--porcelain", cwd=path) == ""
+    assert result.stdout.count("SAME") == 3
+    assert not repo.state_file.exists()
+    (report,) = repo.history()
+    assert [r["patch"] for r in report["report"]] == ["SAME"] * 3
+    # The recovery refs outlive the run.
+    session = report["session"]
+    for name in "ABC":
+        ref = f"refs/project-restack/{session}/snapshot/{name}"
+        assert repo.out("rev-parse", ref) == old[name]
+
+
+def test_rerun_of_a_finished_restack_does_nothing(repo):
+    paths = _linear(repo)
+    assert repo.run(cwd=paths.C).returncode == 0
+    refs = repo.refs()
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.out(
+        "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/"
+    ) == "\n".join(line for line in refs.split("\n") if " refs/heads/" in line)
+    assert result.stdout.count("already in place") == 3
+
+
+def test_check_and_dry_run_write_nothing(repo):
+    paths = _linear(repo)
+    refs = repo.refs()
+
+    check = repo.run("--check", cwd=paths.C)
+    dry = repo.run("--dry-run", cwd=paths.C)
+
+    assert check.returncode == 0, _output(check)
+    assert dry.returncode == 0, _output(dry)
+    assert f"git -C {paths.A} rebase --merge" in dry.stdout
+    assert "<new tip of A>" in dry.stdout
+    assert repo.refs() == refs
+    assert not repo.state_dir.exists()
+
+
+def test_branch_with_no_worktree_here_needs_a_name(repo):
+    paths = _linear(repo)
+    store = repo.base / "bare.git"
+    repo.git("clone", "-q", "--bare", str(repo.path), str(store))
+
+    result = repo.run(cwd=store)
+
+    assert result.returncode == 2, _output(result)
+    assert "name the top <branch>" in result.stderr
+    assert repo.run("--check", "C", cwd=paths.A).returncode == 0
+
+
+def test_amended_lower_branch_needs_target(repo):
+    paths = _amended(repo)
+    repo.git("push", "-q", "-u", "origin", "C", cwd=paths.C)
+    refs = repo.refs()
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "--target A" in result.stderr
+    assert repo.refs() == refs
+
+    result = repo.run("--target", "A", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.on("B", "A")
+    assert repo.log("C", "A") == ["C: c.txt", "B: b.txt"]
+
+
+def test_merged_bottom_branch_is_skipped(repo):
+    paths = _linear(repo, advance=False)
+    repo.git("merge", "-q", "--ff-only", "A")
+    repo.git("push", "-q", "origin", "main")
+    repo.advance_main()
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert "branches at the fork point, not restacked:\n    A\n" in (
+        result.stdout
+    )
+    assert repo.log("C") == ["C: c.txt", "B: b.txt"]
+
+
+def test_skipped_lists_a_local_namesake_of_a_remote_target(repo):
+    paths = _linear(repo, advance=False)
+    repo.git("merge", "-q", "--ff-only", "A")
+    repo.git("push", "-q", "origin", "main")
+    repo.git("branch", "origin/main", "A")
+    repo.advance_main()
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert "    origin/main\n" in result.stdout
+
+
+def test_skipped_leaves_out_a_local_target(repo):
+    paths = _linear(repo, advance=False)
+    repo.git("branch", "X", "main")
+    repo.git("branch", "Y", "main")
+
+    result = repo.run("--target", "X", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert "    Y\n" in result.stdout
+    assert "    X\n" not in result.stdout
+
+
+def test_squash_merged_branch_is_dropped(repo):
+    paths = _linear(repo, advance=False)
+    repo.commit("a.txt", "a.txt\n", "main: squash of A")
+    repo.git("push", "-q", "origin", "main")
+
+    result = repo.run("--drop", "A", cwd=paths.C)
+
+    assert result.returncode == 1, _output(result)
+    assert "DROPPED" in result.stdout
+    assert repo.log("C") == ["C: c.txt", "B: b.txt"]
+    assert repo.log("A", "main~1") == ["A: a.txt"]
+
+
+def test_drop_with_fork_point_at_target(repo):
+    paths = _linear(repo, advance=False)
+
+    result = repo.run("--drop", "A", cwd=paths.C)
+
+    assert result.returncode == 1, _output(result)
+    assert repo.log("C") == ["C: c.txt", "B: b.txt"]
+
+
+def test_drop_needs_its_parent_dropped(repo):
+    paths = _linear(repo)
+    refs = repo.refs()
+
+    result = repo.run("--drop", "B", cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "parent A dropped too" in result.stderr
+    assert repo.refs() == refs
+
+
+def test_onto_below_the_fork_point(repo):
+    repo.advance_main()
+    first = repo.out("rev-parse", "main~1")
+    paths = SimpleNamespace(A=repo.branch("A", "main", ["a.txt"]))
+    paths.B = repo.branch("B", "A", ["b.txt"])
+
+    result = repo.run("--onto", first, cwd=paths.B)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.out("rev-parse", "A~1") == first
+    assert repo.out("rev-parse", "B~2") == first
+
+
+def test_exec_runs_after_each_commit(repo):
+    paths = _linear(repo)
+    log = repo.base / "exec.log"
+
+    result = repo.run(
+        "--exec", f"git log -1 --format=%s >> {log}", cwd=paths.C
+    )
+
+    assert result.returncode == 0, _output(result)
+    assert log.read_text().split("\n")[:-1] == [
+        "A: a.txt",
+        "B: b.txt",
+        "C: c.txt",
+    ]
+
+
+def test_rerun_with_exec_and_autosquash(repo):
+    paths = _linear(repo)
+    assert repo.run(cwd=paths.C).returncode == 0
+    log = repo.base / "exec.log"
+
+    result = repo.run(
+        "--exec", f"git log -1 --format=%s >> {log}", cwd=paths.C
+    )
+
+    assert result.returncode == 0, _output(result)
+    assert len(log.read_text().split("\n")[:-1]) == 3
+
+    repo.commit("c.txt", "c.txt\nfix\n", "fixup! C: c.txt", cwd=paths.C)
+    result = repo.run("--autosquash", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("C") == ["C: c.txt", "B: b.txt", "A: a.txt"]
+    assert "2->1 folded" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "message", ["squash! C: c.txt", "amend! C: c.txt\n\nC: c.txt"]
+)
+def test_autosquash_folds_squash_and_amend(repo, message):
+    paths = _linear(repo)
+    repo.commit("c.txt", "c.txt\nfix\n", message, cwd=paths.C)
+
+    result = repo.run("--autosquash", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("C") == ["C: c.txt", "B: b.txt", "A: a.txt"]
+    assert "2->1 folded" in result.stdout
+
+
+def test_repo_config_does_not_change_the_result(repo):
+    paths = _linear(repo)
+    repo.commit("c.txt", "c.txt\nfix\n", "fixup! C: c.txt", cwd=paths.C)
+    repo.git("config", "rebase.updateRefs", "true")
+    repo.git("config", "rebase.autoSquash", "true")
+    repo.git("config", "rebase.backend", "apply")
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("C") == [
+        "fixup! C: c.txt",
+        "C: c.txt",
+        "B: b.txt",
+        "A: a.txt",
+    ]
+
+
+# Passengers
+
+
+def test_passengers_ride_with_their_mover(repo):
+    paths = SimpleNamespace()
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    repo.git("branch", "A2", "A")
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    repo.git("branch", "backup", "B")
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    repo.advance_main()
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.on("A")
+    assert repo.tip("A2") == repo.tip("A")
+    assert repo.tip("backup") == repo.tip("B")
+    assert repo.out("rev-parse", "B~1") == repo.tip("A")
+    assert "carried by B" in result.stdout
+
+
+def test_branch_with_no_reflog_does_not_refuse(repo):
+    paths = _linear(repo)
+    repo.git("branch", "X", "B")
+    (repo.path / ".git" / "logs" / "refs" / "heads" / "X").unlink()
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("X") == repo.tip("B")
+
+
+def test_passenger_above_every_mover_is_refused(repo):
+    paths = SimpleNamespace(A=repo.branch("A", "main", ["a.txt"]))
+    repo.branch("P", "A", ["p.txt"], worktree=False)
+    repo.advance_main()
+    refs = repo.refs()
+
+    result = repo.run("--tree", cwd=paths.A)
+
+    assert result.returncode == 2, _output(result)
+    assert "P has no worktree" in result.stderr
+    assert repo.refs() == refs
+
+
+def test_mover_on_a_mover_at_the_same_tip(repo):
+    paths = SimpleNamespace(A=repo.branch("A", "main", ["a.txt"]))
+    repo.git("branch", "A2", "A")
+    paths.A2 = repo.worktree("A2")
+    repo.advance_main()
+
+    result = repo.run(cwd=paths.A2)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.on("A")
+    assert repo.tip("A2") == repo.tip("A")
+
+
+def test_passenger_checked_out_after_preflight(repo):
+    paths = SimpleNamespace(A=repo.branch("A", "main", ["a.txt"]))
+    repo.branch("P", "A", ["p.txt"], worktree=False)
+    paths.C = repo.branch("C", "P", ["c.txt"])
+    repo.advance_main()
+    wt = repo.base / "wt-P"
+    marker = repo.base / "added"
+    repo.git(
+        "config",
+        "project.restack.postmove",
+        f"[ -e {marker} ] || {{ git worktree add -q {wt} P && touch {marker}; }}",
+    )
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert f"{wt} now has it checked out" in result.stderr
+    assert "--abort" in result.stderr
+
+    result = repo.run("--abort", cwd=paths.C)
+    assert result.returncode == 0, _output(result)
+
+    result = repo.run(cwd=paths.C)
+    assert result.returncode == 0, _output(result)
+    assert repo.out("rev-parse", "P~1") == repo.tip("A")
+    assert repo.on("A")
+
+
+# Conflicts and resuming
+
+
+def test_conflict_then_continue_rebases_the_rest(repo):
+    paths = _amended(repo, conflict=True)
+
+    result = repo.run("--target", "A", cwd=paths.C)
+
+    assert result.returncode == 3, _output(result)
+    assert "CONFLICT restacking B" in result.stdout
+    statuses = [b["status"] for b in repo.state()["branches"]]
+    assert statuses == ["rebasing", "pending"]
+
+    _resolve(repo, paths.B, "a.txt", "A2\nb\n")
+    result = repo.run("--continue", cwd=paths.A)
+
+    assert result.returncode == 1, _output(result)
+    assert repo.on("B", "A")
+    assert repo.on("C", "B")
+    assert not repo.state_file.exists()
+
+
+def test_conflict_finished_by_hand_then_continue(repo):
+    paths = _amended(repo, conflict=True)
+    assert repo.run("--target", "A", cwd=paths.C).returncode == 3
+    _resolve(repo, paths.B, "a.txt", "A2\nb\n")
+    repo.git("rebase", "--continue", cwd=paths.B)
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 1, _output(result)
+    assert "the rebase finished" in result.stdout
+    assert repo.on("C", "B")
+
+
+def test_conflict_then_skip(repo):
+    paths = _conflict_on_c(repo)
+    assert repo.run(cwd=paths.C).returncode == 3
+
+    result = repo.run("--skip", cwd=paths.C)
+
+    assert result.returncode == 1, _output(result)
+    assert repo.tip("C") == repo.tip("B")
+
+
+def test_skip_with_no_rebase_stopped_is_refused(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+
+    result = repo.run("--skip", cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+
+
+def test_conflict_then_abort_restores_everything(repo):
+    paths = _amended(repo, conflict=True)
+    old = {name: repo.tip(name) for name in "ABC"}
+    assert repo.run("--target", "A", cwd=paths.C).returncode == 3
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "ABC"} == old
+    assert repo.out("status", "--porcelain", cwd=paths.B) == ""
+    assert not repo.state_file.exists()
+    assert len(repo.history()) == 1
+
+
+def test_abort_after_a_mover_moved(repo):
+    paths = _linear(repo)
+    old = {name: repo.tip(name) for name in "ABC"}
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    assert repo.tip("B") != old["B"]
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "ABC"} == old
+    for name in "AB":
+        path = getattr(paths, name)
+        assert repo.out("status", "--porcelain", cwd=path) == ""
+        assert repo.out("diff", "--cached", cwd=path) == ""
+    assert repo.run("--check", "--no-hook", cwd=paths.C).returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("switch", "checked_out"),
+    [(("-c", "other"), "refs/heads/other"), (("--detach",), "a detached")],
+)
+def test_worktree_switched_before_its_rebase(repo, switch, checked_out):
+    paths = _linear(repo)
+    dump = repo.base / "refs.txt"
+    repo.git(
+        "config",
+        "project.restack.postmove",
+        f'if [ "$GIT_PROJECT_RESTACK_BRANCH" = B ]; then '
+        f"git -C {paths.C} switch -q {' '.join(switch)} && "
+        f"git -C {repo.path} for-each-ref > {dump}; fi",
+    )
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "C changed since the snapshot" in result.stderr
+    assert f"has {checked_out}" in result.stderr
+    assert repo.out("for-each-ref") == dump.read_text().strip()
+
+
+def test_done_mover_moved_by_hand_stops(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    repo.commit("b2.txt", "b2\n", "B: b2.txt", cwd=paths.B)
+    refs = repo.refs()
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "B: status done, operation none, tip stray" in result.stderr
+    assert repo.refs() == refs
+
+
+def test_rebase_finished_by_hand_then_switched_stops(repo):
+    paths = _conflict_on_c(repo)
+    assert repo.run(cwd=paths.C).returncode == 3
+    _resolve(repo, paths.C, "main.txt", "main\nmore\nC\n")
+    repo.git("rebase", "--continue", cwd=paths.C)
+    repo.git("switch", "-q", "-c", "other", cwd=paths.C)
+    refs = repo.refs()
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "has refs/heads/other checked out after the rebase" in (
+        result.stderr
+    )
+    assert repo.refs() == refs
+    assert repo.state()["branches"][2]["status"] == "rebasing"
+
+
+def test_conflict_with_exec_then_continue(repo):
+    paths = _amended(repo, conflict=True)
+    log = repo.base / "exec.log"
+    result = repo.run(
+        "--target",
+        "A",
+        "--exec",
+        f"git log -1 --format=%s >> {log}",
+        cwd=paths.C,
+    )
+    assert result.returncode == 3, _output(result)
+
+    _resolve(repo, paths.B, "a.txt", "A2\nb\n")
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 1, _output(result)
+    assert "C: c.txt" in log.read_text().split("\n")
+
+
+def test_rebasing_with_no_rebase_runs_again(repo):
+    paths = _linear(repo)
+    marker = repo.base / "pass"
+    assert repo.run("--exec", f"test -e {marker}", cwd=paths.C).returncode == 3
+    repo.git("rebase", "--abort", cwd=paths.A)
+    marker.touch()
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.on("A")
+
+
+def test_crash_after_the_rebase_is_reconciled(repo):
+    paths = _conflict_on_c(repo)
+    assert repo.run(cwd=paths.C).returncode == 3
+    state = repo.state()
+    b = state["branches"][1]
+    b.update(status="rebasing", new_tip=None, carried_tips={}, hook=None)
+    repo.write_state(state)
+    _resolve(repo, paths.C, "main.txt", "C\n")
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 1, _output(result)
+    assert "B: the rebase finished" in result.stdout
+    (report,) = repo.history()
+    assert report["branches"][1]["status"] == "done"
+
+
+def test_abort_from_the_crash_state(repo):
+    paths = _conflict_on_c(repo)
+    old = {name: repo.tip(name) for name in "ABC"}
+    assert repo.run(cwd=paths.C).returncode == 3
+    state = repo.state()
+    state["branches"][1].update(
+        status="rebasing", new_tip=None, carried_tips={}, hook=None
+    )
+    repo.write_state(state)
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "ABC"} == old
+
+
+def test_abort_keeps_commits_made_after_the_rebase(repo):
+    paths = _amended(repo, conflict=True)
+    old = repo.tip("B")
+    assert repo.run("--target", "A", cwd=paths.C).returncode == 3
+    _resolve(repo, paths.B, "a.txt", "A2\nb\n")
+    repo.git("rebase", "--continue", cwd=paths.B)
+    extra = repo.commit("extra.txt", "extra\n", "B: extra", cwd=paths.B)
+    session = repo.state()["session"]
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("B") == old
+    aborted = f"refs/project-restack/{session}/aborted/B"
+    assert repo.out("rev-parse", aborted) == extra
+    assert aborted in result.stdout
+
+
+def test_abort_leaves_a_pending_mover_alone(repo):
+    paths = _amended(repo, conflict=True)
+    old_b = repo.tip("B")
+    assert repo.run("--target", "A", cwd=paths.C).returncode == 3
+    extra = repo.commit("extra.txt", "extra\n", "C: extra", cwd=paths.C)
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("B") == old_b
+    assert repo.tip("C") == extra
+
+
+def test_abort_resets_a_passenger_checked_out_since(repo):
+    paths = SimpleNamespace()
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    old = repo.tip("A")
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    repo.advance_main()
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    assert repo.tip("A") != old
+    wt = repo.worktree("A")
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("A") == old
+    assert repo.out("status", "--porcelain", cwd=wt) == ""
+
+
+def test_abort_refuses_a_passenger_moved_since(repo):
+    paths = SimpleNamespace()
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    repo.advance_main()
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    repo.git("branch", "-f", "A", "main")
+    refs = repo.refs()
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "A: at" in result.stderr
+    assert repo.refs() == refs
+
+
+def test_abort_again_after_a_failed_passenger_transaction(repo):
+    paths = SimpleNamespace()
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    old = {"A": repo.tip("A")}
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    old["B"] = repo.tip("B")
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    repo.advance_main()
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    session = repo.state()["session"]
+    lock = repo.path / ".git" / "refs" / "heads" / "A.lock"
+    lock.touch()
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "cannot restore A" in result.stderr
+    assert repo.tip("B") == old["B"]
+    assert repo.tip("A") != old["A"]
+
+    lock.unlink()
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("A") == old["A"]
+    assert repo.out("rev-parse", f"refs/project-restack/{session}/aborted/B")
+
+
+def test_abort_stops_on_an_aborted_ref_at_another_commit(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    session = repo.state()["session"]
+    aborted = f"refs/project-restack/{session}/aborted/B"
+    repo.git("update-ref", aborted, "C")
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert f"git update-ref -d {aborted}" in result.stderr
+
+
+def test_abort_stops_on_a_moved_recovery_ref(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    session = repo.state()["session"]
+    repo.git(
+        "update-ref", f"refs/project-restack/{session}/snapshot/A", "main"
+    )
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "A: the recovery ref" in result.stderr
+
+
+def _way_out(result):
+    """Return the commands the manual way out prints, the mv -n last."""
+    lines = result.stderr.split("\n")
+    start = next(
+        i
+        for i, line in enumerate(lines)
+        if line.endswith("the snapshot table are kept:")
+    )
+    commands = []
+    for line in lines[start + 1 :]:
+        commands.append(line.strip())
+        if line.strip().startswith("mv -n "):
+            return commands
+    raise AssertionError(result.stderr)
+
+
+def _run_way_out(repo, commands):
+    for command in commands:
+        subprocess.run(shlex.split(command), cwd=repo.path, check=True)
+
+
+def test_removed_worktree_prints_the_way_out(repo):
+    paths = _linear(repo)
+    old = repo.tip("A")
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    new = repo.tip("A")
+    repo.git("worktree", "remove", "--force", str(paths.A))
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    commands = _way_out(result)
+    assert commands[:-1] == [f"git update-ref refs/heads/A {old} {new}"]
+    _run_way_out(repo, commands)
+    assert repo.run("--check", "--no-hook", cwd=paths.C).returncode == 0
+    assert len(repo.recovery_refs()) == 3
+
+
+@pytest.mark.parametrize("name", ["A", "-m"])
+def test_way_out_restores_a_moved_passenger(repo, name):
+    paths = SimpleNamespace()
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    if name != "A":
+        repo.git("update-ref", f"refs/heads/{name}", "refs/heads/A")
+        repo.git("update-ref", "-d", "refs/heads/A")
+    repo.advance_main()
+    old = {ref: repo.tip(ref) for ref in (name, "B")}
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    new = {ref: repo.tip(ref) for ref in (name, "B")}
+    assert new[name] != old[name]
+    repo.git("worktree", "remove", "--force", str(paths.B))
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    commands = _way_out(result)
+    assert sorted(commands[:-1]) == sorted(
+        f"git update-ref {shlex.quote('refs/heads/' + ref)} {old[ref]} "
+        f"{new[ref]}"
+        for ref in (name, "B")
+    )
+    others = [
+        line
+        for line in repo.refs().split("\n")
+        if line.split()[1] not in (f"refs/heads/{name}", "refs/heads/B")
+    ]
+    _run_way_out(repo, commands)
+    assert {ref: repo.tip(ref) for ref in (name, "B")} == old
+    assert [
+        line
+        for line in repo.refs().split("\n")
+        if line.split()[1] not in (f"refs/heads/{name}", "refs/heads/B")
+    ] == others
+    result = repo.run("--check", "--no-hook", cwd=paths.C)
+    assert result.returncode == 0, _output(result)
+
+
+def _left(result):
+    """Return each branch the way out leaves alone, as name: (tip, snapshot)."""
+    lines = result.stderr.split("\n")
+    start = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if line.endswith("to its snapshot:")
+        ),
+        None,
+    )
+    if start is None:
+        return {}
+    left = {}
+    for line in lines[start + 1 :]:
+        if not line.startswith("    "):
+            break
+        name, _at, tip, _snapshot, snapshot = line.split()
+        left[name] = (tip.rstrip(","), snapshot)
+    return left
+
+
+def test_way_out_leaves_a_branch_in_a_worktree(repo):
+    paths = _linear(repo)
+    old = repo.tip("A")
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    assert repo.on("A")
+    repo.git("worktree", "remove", "--force", str(paths.B))
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    (restore, _mv) = _way_out(result)
+    assert restore.startswith("git update-ref refs/heads/B ")
+    assert _left(result) == {"A": (repo.tip("A"), old)}
+    # The warning comes before the commands, which end the session.
+    assert result.stderr.index("to its snapshot:") < result.stderr.index(
+        "the snapshot table are kept:"
+    )
+
+
+def test_way_out_leaves_a_pending_branch_with_new_commits(repo):
+    paths = _linear(repo)
+    old = {name: repo.tip(name) for name in "AC"}
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    (recorded,) = (
+        b["new_tip"]
+        for b in repo.state()["branches"]
+        if b["ref"].endswith("/A")
+    )
+    mine = repo.commit("mine.txt", "mine\n", "mine", cwd=paths.C)
+    repo.git("checkout", "-q", "--detach", cwd=paths.C)
+    repo.git("worktree", "remove", "--force", str(paths.A))
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    commands = _way_out(result)
+    assert commands[:-1] == [
+        f"git update-ref refs/heads/A {old['A']} {recorded}"
+    ]
+    assert _left(result) == {"C": (mine, old["C"])}
+    _run_way_out(repo, commands)
+    assert repo.tip("A") == old["A"]
+    assert repo.tip("C") == mine
+
+
+def test_way_out_leaves_a_branch_past_its_recorded_tip(repo):
+    paths = _linear(repo)
+    old = repo.tip("A")
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    mine = repo.commit("mine.txt", "mine\n", "mine", cwd=paths.A)
+    repo.git("checkout", "-q", "--detach", cwd=paths.A)
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert _way_out(result)[:-1] == []
+    assert _left(result) == {"A": (mine, old)}
+
+
+def test_way_out_leaves_a_passenger_of_a_mover_in_place(repo):
+    paths = SimpleNamespace()
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    repo.advance_main()
+    old = {name: repo.tip(name) for name in "ABC"}
+    _fail_hook(repo, "C")
+    assert repo.run(cwd=paths.C).returncode == 4
+    new = repo.tip("C")
+    # Make B look like a mover the shortcut took, which records its
+    # passenger's tip as it finds it.
+    mine = repo.out(
+        "commit-tree", f"{old['A']}^{{tree}}", "-p", old["A"], "-m", "mine"
+    )
+    repo.git("update-ref", "refs/heads/A", mine)
+    repo.git("reset", "-q", "--keep", old["B"], cwd=paths.B)
+    state = repo.state()
+    for b in state["branches"]:
+        if b["ref"] == "refs/heads/B":
+            b["new_tip"] = old["B"]
+            b["carried_tips"] = {"refs/heads/A": mine}
+    repo.write_state(state)
+    repo.git("worktree", "remove", "--force", str(paths.C))
+
+    result = repo.run("--abort", cwd=paths.B)
+
+    assert result.returncode == 4, _output(result)
+    assert _way_out(result)[:-1] == [
+        f"git update-ref refs/heads/C {old['C']} {new}"
+    ]
+    assert _left(result) == {"A": (mine, old["A"])}
+
+
+def test_way_out_survives_an_unreadable_session(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    state = repo.state()
+    state["session"] = "bogus"
+    repo.write_state(state)
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    (mv,) = _way_out(result)
+    assert mv.startswith("mv -n ")
+    assert _left(result) == {}
+
+
+def test_way_out_leaves_a_branch_an_operation_names(repo):
+    paths = _linear(repo)
+    old = repo.tip("B")
+    _fail_hook(repo, "B")
+    assert repo.run(cwd=paths.C).returncode == 4
+    tip = repo.tip("B")
+    repo.git("worktree", "remove", "--force", str(paths.B))
+    other = repo.worktree("B")
+    proc = repo.git(
+        "rebase", "-q", "--exec", "false", "HEAD~1", cwd=other, check=False
+    )
+    assert proc.returncode != 0, proc.stderr
+    assert repo.tip("B") == tip
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert not any("refs/heads/B" in line for line in _way_out(result))
+    assert _left(result)["B"] == (tip, old)
+
+
+def test_archive_never_replaces_a_history_file(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    session = repo.state()["session"]
+    existing = repo.state_dir / "history" / f"{session}.json"
+    existing.write_text("keep\n")
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert existing.read_text() == "keep\n"
+
+
+def test_tampered_state_stops(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    state = repo.state()
+    state["branches"][0]["tip"] = "zz"
+    repo.write_state(state)
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "not a valid restack state" in result.stderr
+    assert "mv -n " in result.stderr
+
+
+@pytest.mark.parametrize("target_ref", ["main", "refs/a..b", 7])
+def test_tampered_target_ref_stops(repo, target_ref):
+    paths = _linear(repo)
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    state = repo.state()
+    state["target_ref"] = target_ref
+    repo.write_state(state)
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert f"target_ref {target_ref!r}" in result.stderr
+
+
+def test_unreadable_state_names_an_unreadable_history_file(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    repo.state_file.write_text("{")
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "/history/unreadable-" in result.stderr
+
+
+def test_state_lists_the_stack_from_the_start(repo):
+    paths = SimpleNamespace()
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    repo.advance_main()
+    old = {name: repo.tip(name) for name in "ABC"}
+    _fail_hook(repo, "B")
+
+    assert repo.run(cwd=paths.C).returncode == 4
+
+    state = repo.state()
+    rows = {b["ref"]: b for b in state["branches"]}
+    assert {ref: b["tip"] for ref, b in rows.items()} == {
+        f"refs/heads/{name}": tip for name, tip in old.items()
+    }
+    assert rows["refs/heads/A"]["mover"] == "refs/heads/B"
+    assert rows["refs/heads/B"]["carries"] == ["refs/heads/A"]
+    assert [s["tip"] for s in state["snapshot"]] == list(old.values())
+
+
+# Hooks
+
+
+def test_failing_postmove_hook_runs_again_on_continue(repo):
+    paths = _linear(repo)
+    log = repo.base / "hook.log"
+    _fail_hook(repo, "A", log)
+
+    assert repo.run(cwd=paths.C).returncode == 4
+    Path(f"{log}.ok").touch()
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert log.read_text().split() == ["A", "A", "B", "C"]
+
+
+def test_continue_no_hook_marks_the_hook_done(repo):
+    paths = _linear(repo)
+    log = repo.base / "hook.log"
+    _fail_hook(repo, "A", log)
+
+    assert repo.run(cwd=paths.C).returncode == 4
+    result = repo.run("--continue", "--no-hook", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert log.read_text().split() == ["A"]
+
+
+def test_hook_data_reaches_the_hook_as_data(repo):
+    name = "inj$(touch${IFS}pwned)"
+    path = repo.branch(name, "main", ["a.txt"])
+    repo.advance_main()
+    log = repo.base / "post.log"
+    finish = repo.base / "finish.log"
+    repo.git(
+        "config",
+        "project.restack.postmove",
+        f'printf "%s %s\\n" "$GIT_PROJECT_RESTACK_BRANCH" '
+        f'"$GIT_PROJECT_RESTACK_NEW_TIP" >> {log}',
+    )
+    repo.git(
+        "config",
+        "project.restack.finish",
+        f'printf "%s %s\\n" "$GIT_PROJECT_RESTACK_REPORT" '
+        f'"$GIT_PROJECT_RESTACK_STATUS" >> {finish}',
+    )
+
+    result = repo.run(cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert log.read_text() == f"{name} {repo.tip(name)}\n"
+    report, status = finish.read_text().split()
+    assert Path(report).is_file()
+    assert status == "0"
+    for where in (repo.base, repo.path, path):
+        assert not (where / "pwned").exists()
+
+
+def test_ref_moved_before_its_rebase_stops(repo):
+    paths = _linear(repo)
+    repo.git(
+        "config",
+        "project.restack.postmove",
+        f'[ "$GIT_PROJECT_RESTACK_BRANCH" != B ] || '
+        f"git -C {paths.C} commit -q --allow-empty -m extra",
+    )
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "C: status pending" in result.stderr
+
+
+# Refusals
+
+
+def _dirty(repo, paths):
+    (paths.B / "b.txt").write_text("dirty\n")
+
+
+def _merge(repo, paths):
+    repo.branch("side", "A", ["side.txt"], worktree=False)
+    repo.git("merge", "-q", "--no-edit", "side", cwd=paths.C)
+
+
+def _sequencer(repo, paths):
+    gitdir = Path(repo.out("rev-parse", "--absolute-git-dir", cwd=paths.B))
+    (gitdir / "sequencer").mkdir()
+
+
+def _bisect(repo, paths):
+    gitdir = Path(repo.out("rev-parse", "--absolute-git-dir", cwd=paths.B))
+    (gitdir / "BISECT_LOG").write_text("")
+
+
+def _prunable(repo, paths):
+    shutil.rmtree(paths.B)
+
+
+def _state(repo, paths):
+    repo.state_dir.mkdir()
+    repo.state_file.write_text("{}")
+
+
+@pytest.mark.parametrize(
+    ("make", "args", "message"),
+    [
+        (_dirty, (), "has tracked changes"),
+        (_merge, (), "merge commit"),
+        (_sequencer, (), "has sequencer"),
+        (_bisect, (), "has BISECT_LOG"),
+        (_prunable, (), "is prunable"),
+        (_state, (), "a restack is in progress"),
+        (None, ("--drop", "nosuch"), "--drop nosuch is not in the stack"),
+        (None, ("--not-rewritten", "nosuch"), "is not a local branch"),
+        (None, ("--drop", "C"), "--drop cannot name the top"),
+        (None, ("--continue", "--tree"), "--continue takes no --tree"),
+        (None, ("--abort", "--check"), "cannot be combined"),
+        (None, ("--target", "nosuch"), "--target nosuch is not a commit"),
+    ],
+)
+def test_refusals_change_nothing(repo, make, args, message):
+    paths = _linear(repo)
+    if make is not None:
+        make(repo, paths)
+    refs = repo.refs()
+
+    result = repo.run(*args, cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert message in result.stderr
+    assert repo.refs() == refs
+
+
+def test_held_lock_refuses(repo):
+    paths = _linear(repo)
+    assert repo.run("--check", cwd=paths.C).returncode == 0
+    assert not (repo.state_dir / "lock").exists()
+    repo.state_dir.mkdir()
+    fd = os.open(repo.state_dir / "lock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+        result = repo.run(cwd=paths.C)
+        check = repo.run("--check", cwd=paths.C)
+    finally:
+        os.close(fd)
+
+    assert result.returncode == 2, _output(result)
+    assert "holds the lock" in result.stderr
+    assert check.returncode == 2, _output(check)
+
+
+def test_amend_across_a_branch_boundary_is_refused(repo):
+    paths = SimpleNamespace(A=repo.branch("A", "main", ["a.txt"]))
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    paths.C = repo.branch("C", "B", [])
+    repo.commit("b.txt", "b.txt\nmore\n", "amend! B: b.txt", cwd=paths.C)
+    repo.advance_main()
+    refs = repo.refs()
+
+    result = repo.run("--autosquash", cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "whose target is in B" in result.stderr
+    assert repo.refs() == refs
+
+
+def test_local_target_without_fork_point_needs_upstream(repo):
+    repo.branch("base", "main", ["t.txt"], worktree=False)
+    old = repo.tip("base")
+    path = repo.branch("A", "base", ["a.txt"])
+    tree = repo.out("rev-parse", "main^{tree}")
+    new = repo.out("commit-tree", "-p", "main", "-m", "base again", tree)
+    repo.git("branch", "-D", "base")
+    repo.git("branch", "base", new)
+    refs = repo.refs()
+
+    result = repo.run("--target", "base", cwd=path)
+
+    assert result.returncode == 2, _output(result)
+    assert "--upstream" in result.stderr
+    assert repo.refs() == refs
+
+    result = repo.run("--target", "base", "--upstream", old, cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("A", "base") == ["A: a.txt"]
+
+
+def test_local_main_reset_after_holding_a_stack_commit(repo):
+    repo.commit("a.txt", "a.txt\n", "A: a.txt")
+    repo.git("branch", "A")
+    repo.git("reset", "-q", "--hard", "origin/main")
+    repo.worktree("A")
+    path = repo.branch("B", "A", ["b.txt"])
+    repo.advance_main()
+    refs = repo.refs()
+
+    result = repo.run(cwd=path)
+
+    assert result.returncode == 2, _output(result)
+    assert "--not-rewritten main" in result.stderr
+    assert repo.refs() == refs
+
+    result = repo.run("--not-rewritten", "main", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("B") == ["B: b.txt", "A: a.txt"]
+
+
+def test_branch_moved_backward_is_refused(repo):
+    a = repo.branch("A", "main", ["a.txt", "a2.txt"])
+    path = repo.branch("B", "A", ["b.txt"])
+    repo.git("reset", "-q", "--hard", "HEAD~1", cwd=a)
+    repo.advance_main()
+    refs = repo.refs()
+
+    result = repo.run(cwd=path)
+
+    assert result.returncode == 2, _output(result)
+    assert "--not-rewritten A" in result.stderr
+    assert repo.refs() == refs
+
+    result = repo.run("--not-rewritten", "A", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("B") == ["B: b.txt", "A: a2.txt", "A: a.txt"]
+
+
+def test_default_target_with_two_project_branches(repo):
+    paths = _linear(repo)
+    repo.git("config", "--add", "project.branch", "dev")
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "more than one branch or remote" in result.stderr
+
+
+def test_default_target_that_does_not_resolve(repo):
+    paths = _linear(repo)
+    repo.git("config", "project.remote", "nosuch")
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "refs/remotes/nosuch/main does not resolve" in result.stderr
+
+
+def test_single_branch_store_is_refused(tmp_path):
+    solo = _Repo(tmp_path.resolve(), branch="solo", project=False)
+
+    result = solo.run()
+
+    assert result.returncode == 2, _output(result)
+    assert "the main branch solo is in the stack" in result.stderr
+
+
+def test_branch_above_the_top_is_named(repo):
+    paths = _linear(repo)
+    refs = repo.refs()
+
+    result = repo.run(cwd=paths.B)
+
+    assert result.returncode == 2, _output(result)
+    assert "C  (above the top)" in result.stderr
+    assert repo.refs() == refs
+
+
+# Trees
+
+
+def _tree(repo, c1_files=("c1.txt",), main=("main2.txt", "more\n")):
+    """main <- P, with C1 and C2 on P. C1 comes first in stack order."""
+    paths = SimpleNamespace()
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    paths.C1 = repo.branch("C1", "P", list(c1_files))
+    paths.C2 = repo.branch("C2", "P", ["c2a.txt", "c2b.txt", "c2c.txt"])
+    repo.advance_main(*main)
+    return paths
+
+
+def test_tree_needs_tree(repo):
+    paths = _tree(repo)
+    refs = repo.refs()
+
+    result = repo.run(cwd=paths.C1)
+
+    assert result.returncode == 2, _output(result)
+    assert "--tree" in result.stderr
+    assert "C2  (a fork)" in result.stderr
+    assert repo.refs() == refs
+
+
+def test_tree_shares_a_passenger(repo):
+    paths = _tree(repo)
+    # A second replay of P a second later would get a new commit id.
+    repo.git("config", "project.restack.postmove", "sleep 1")
+
+    result = repo.run("--tree", cwd=paths.C1)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.on("P")
+    assert repo.out("merge-base", "C1", "C2") == repo.tip("P")
+    assert repo.log("C1") == ["C1: c1.txt", "P: p.txt"]
+    assert repo.log("C2") == [
+        "C2: c2c.txt",
+        "C2: c2b.txt",
+        "C2: c2a.txt",
+        "P: p.txt",
+    ]
+    (history,) = repo.history()
+    c2 = next(b for b in history["branches"] if b["ref"] == "refs/heads/C2")
+    assert c2["anchor"] == "refs/heads/P"
+    assert c2["new_parent"] == repo.tip("P")
+
+
+def test_tree_conflict_then_continue(repo):
+    paths = _tree(
+        repo, c1_files=[("main.txt", "C1\n")], main=("main.txt", "x\n")
+    )
+    assert repo.run("--tree", cwd=paths.C1).returncode == 3
+    _resolve(repo, paths.C1, "main.txt", "C1\n")
+
+    result = repo.run("--continue", cwd=paths.C1)
+
+    assert result.returncode == 1, _output(result)
+    assert repo.out("merge-base", "C1", "C2") == repo.tip("P")
+    assert repo.on("P")
+
+
+def test_tree_abort_after_one_child_moved(repo):
+    paths = SimpleNamespace()
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    paths.C1 = repo.branch("C1", "P", ["c1.txt"])
+    paths.C2 = repo.branch("C2", "P", [("main.txt", "C2\n"), "c2b.txt"])
+    repo.advance_main("main.txt", "x\n")
+    old = {name: repo.tip(name) for name in ("P", "C1", "C2")}
+    assert repo.run("--tree", cwd=paths.C1).returncode == 3
+
+    result = repo.run("--abort", cwd=paths.C1)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in old} == old
+
+
+def test_verdict_reads_each_branch_own_commits(repo):
+    paths = _tree(repo, main=("p.txt", "main\n"))
+    assert repo.run("--tree", cwd=paths.C1).returncode == 3
+    _resolve(repo, paths.C1, "p.txt", "P2\n")
+
+    result = repo.run("--continue", cwd=paths.C1)
+
+    assert result.returncode == 1, _output(result)
+    verdicts = {
+        row["branch"]: row["patch"] for row in repo.history()[0]["report"]
+    }
+    assert verdicts == {
+        "refs/heads/P": "DIFFERS",
+        "refs/heads/C1": "SAME",
+        "refs/heads/C2": "SAME",
+    }
+
+
+def test_sibling_at_the_fork_point_is_not_in_the_tree(repo):
+    paths = _linear(repo, advance=False)
+    repo.branch("S", "main", ["s.txt"], worktree=False)
+    old = repo.tip("S")
+    repo.advance_main()
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("S") == old
+
+
+def test_branch_off_a_sibling_is_in_the_tree(repo):
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    path = repo.branch("B", "A", ["b.txt"])
+    repo.branch("S", "A", ["s.txt"], worktree=False)
+    repo.branch("S2", "S", ["s2.txt"])
+    repo.advance_main()
+
+    result = repo.run("--tree", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("S2") == ["S2: s2.txt", "S: s.txt", "A: a.txt"]
+    assert repo.on("S2")
+
+
+def test_drop_under_two_movers(repo):
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    path = repo.branch("B1", "A", ["b1.txt"])
+    repo.branch("B2", "A", ["b2.txt"])
+    repo.commit("a.txt", "a.txt\n", "main: squash of A")
+    repo.git("push", "-q", "origin", "main")
+
+    result = repo.run("--tree", "--drop", "A", cwd=path)
+
+    assert result.returncode == 1, _output(result)
+    assert repo.log("B1") == ["B1: b1.txt"]
+    assert repo.log("B2") == ["B2: b2.txt"]
+
+
+def test_unnamed_fork_is_refused(repo):
+    repo.branch("U", "main", ["u.txt"], worktree=False)
+    fork = repo.tip("U")
+    path = repo.branch("C1", "U", ["c1.txt"])
+    repo.branch("C2", "U", ["c2.txt"])
+    repo.git("branch", "-D", "U")
+    repo.advance_main()
+    refs = repo.refs()
+
+    result = repo.run("--tree", cwd=path)
+
+    assert result.returncode == 2, _output(result)
+    assert f"git branch <name> {fork}" in result.stderr
+    assert repo.refs() == refs
+
+
+def test_dropped_branch_and_mover_with_an_unnamed_fork(repo):
+    repo.branch("U", "main", ["u.txt"], worktree=False)
+    fork = repo.tip("U")
+    repo.branch("A", "U", ["a.txt"], worktree=False)
+    path = repo.branch("S", "U", ["s.txt"])
+    repo.git("branch", "-D", "U")
+    repo.advance_main()
+    refs = repo.refs()
+
+    result = repo.run("--tree", "--drop", "A", cwd=path)
+
+    assert result.returncode == 2, _output(result)
+    assert fork in result.stderr
+    assert repo.refs() == refs
+
+
+@pytest.mark.parametrize("name", ["0at", "zat"])
+def test_mover_at_a_dropped_tip(repo, name):
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    repo.git("branch", name, "A")
+    path = repo.worktree(name)
+    repo.advance_main()
+
+    result = repo.run("--drop", "A", cwd=path)
+
+    assert result.returncode == 1, _output(result)
+    assert repo.tip(name) == repo.tip("main")
+
+
+def test_passenger_at_a_dropped_tip(repo):
+    repo.branch("A", "main", ["a.txt"], worktree=False)
+    repo.git("branch", "P", "A")
+    path = repo.branch("B", "A", ["b.txt"])
+    repo.advance_main()
+    refs = repo.refs()
+
+    result = repo.run("--drop", "A", cwd=path)
+
+    assert result.returncode == 2, _output(result)
+    assert "--drop P too" in result.stderr
+    assert repo.refs() == refs
+
+    result = repo.run("--drop", "A", "--drop", "P", cwd=path)
+
+    assert result.returncode == 1, _output(result)
+    assert repo.log("B") == ["B: b.txt"]
+
+
+# In-process
+
+
+def test_session_ids_differ_in_one_second():
+    now = datetime.datetime(2026, 11, 30, 12, 0, 0, tzinfo=datetime.UTC)
+
+    first = restack._session_id(now, 100)
+    second = restack._session_id(now, 101)
+
+    assert first != second
+    assert first == "20261130T120000Z-100"
+
+
+def test_existing_snapshot_anchor_stops_before_anything_moves(
+    repo, monkeypatch
+):
+    paths = _linear(repo)
+    session = "20991231T000000Z-1"
+    monkeypatch.setattr(restack, "_session_id", lambda now, pid: session)
+    repo.git(
+        "update-ref", f"refs/project-restack/{session}/snapshot/B", "main"
+    )
+    heads = repo.out("for-each-ref", "refs/heads/")
+
+    rc = _in_process(monkeypatch, paths.C)
+
+    assert rc == 4
+    assert repo.out("for-each-ref", "refs/heads/") == heads
+    assert not repo.state_file.exists()
+
+
+def test_uncaught_exception_exits_4(repo, monkeypatch):
+    paths = _linear(repo)
+
+    def explode(self, state, m):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(restack._Restack, "record_move", explode)
+
+    assert _in_process(monkeypatch, paths.C) == 4
+
+
+def test_continue_keeps_the_refs_of_an_old_session(repo, monkeypatch):
+    paths = _linear(repo)
+    session = "20200101T000000Z-1"
+    monkeypatch.setattr(restack, "_session_id", lambda now, pid: session)
+    _fail_hook(repo, "A")
+    assert _in_process(monkeypatch, paths.C) == 4
+    repo.git("config", "--unset", "project.restack.postmove")
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert len(repo.recovery_refs()) == 3
+
+
+def test_prune_removes_old_sessions(repo):
+    paths = _linear(repo)
+    recent = restack._session_id(restack._utc_now(), 1)
+    for session in ("20200101T000000Z-1", "20200101T000000Z-2", recent):
+        repo.git(
+            "update-ref", f"refs/project-restack/{session}/snapshot/A", "main"
+        )
+    history = repo.state_dir / "history"
+    history.mkdir(parents=True)
+    (history / "20200101T000000Z-1.json").write_text("{}")
+    (history / f"{recent}.json").write_text("{}")
+    unreadable = history / "unreadable-x.json"
+    unreadable.write_text("{")
+    old = datetime.datetime(2020, 1, 1, tzinfo=datetime.UTC).timestamp()
+    os.utime(unreadable, (old, old))
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    refs = repo.recovery_refs()
+    assert not [ref for ref in refs if "/20200101T000000Z-" in ref]
+    assert f"refs/project-restack/{recent}/snapshot/A" in refs
+    names = sorted(p.name for p in history.iterdir())
+    assert "20200101T000000Z-1.json" not in names
+    assert "unreadable-x.json" not in names
+    assert f"{recent}.json" in names

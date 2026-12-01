@@ -57,7 +57,7 @@ import pygit2
 from git_project import Git, GitProjectError, Plugin, add_top_level_command
 
 from git_project_core_plugins.common import (
-    _GIT_REDIRECT_VARS,
+    _refuse_redirect_vars,
     add_plugin_version_argument,
 )
 from git_project_core_plugins.worktree import (
@@ -80,11 +80,13 @@ _ALLOWED = (
     ("branch", "prune"),
     ("config",),
     ("run",),
+    ("restack",),
 )
 _WORKTREE_ADD = ("worktree", "add")
 _WORKTREE_RM = ("worktree", "rm")
 _BRANCH_PRUNE = ("branch", "prune")
 _RUN = ("run",)
+_RESTACK = ("restack",)
 
 # The options multirepo passes to worktree add and rm itself.
 _RESERVED = ("--check", "--multirepo")
@@ -402,12 +404,6 @@ def _resolve_set(setfile, name, allow_missing):
 # Children
 
 
-def _refuse_redirect_vars():
-    found = [var for var in _GIT_REDIRECT_VARS if var in os.environ]
-    if found:
-        raise GitProjectError(f"Refusing to run with {', '.join(found)} set")
-
-
 def _child_executable():
     """Return this program as an absolute path, so a child started in another
     directory runs it. Its name is kept, since the project comes from it.
@@ -514,7 +510,7 @@ def _start(task, capture, new_session):
         return None
 
 
-def _run_serial(tasks, cancel, capture):
+def _run_serial(tasks, cancel, capture, stop=None):
     for task in tasks:
         if cancel.cancelled:
             break
@@ -524,6 +520,8 @@ def _run_serial(tasks, cancel, capture):
         # it without help.
         proc = _start(task, capture, new_session=False)
         if proc is None:
+            if stop is not None and stop(task):
+                break
             continue
         if cancel.cancelled and not cancel.terminated:
             # A Ctrl-C that came after the check above may have missed it.
@@ -546,6 +544,8 @@ def _run_serial(tasks, cancel, capture):
                 ):
                     proc.kill()
                     killed = True
+        if stop is not None and stop(task):
+            break
 
 
 def _killpg(pgid, signum):
@@ -613,13 +613,14 @@ def _run_parallel(tasks, jobs, cancel, on_done):
             proc.wait()
 
 
-def _run(tasks, jobs, cancel, capture, on_done=None):
+def _run(tasks, jobs, cancel, capture, on_done=None, stop=None):
     """Run each task's child, serially or up to jobs at once. Stop starting
-    children once cancel records a signal.
+    children once cancel records a signal, or, when serial, once stop(task)
+    is true for a finished task.
 
     """
     if jobs is None:
-        _run_serial(tasks, cancel, capture)
+        _run_serial(tasks, cancel, capture, stop)
     else:
         _run_parallel(tasks, jobs, cancel, on_done)
 
@@ -681,6 +682,144 @@ def _refuse_reserved(args):
                 raise GitProjectError(
                     f"multirepo passes {option} itself, so {arg} is refused"
                 )
+
+
+def _restack_refusal(message):
+    """Print message as main prints an error, and return restack's refusal
+    status, since main would exit 255.
+
+    """
+    print(GitProjectError(message).message)
+    return 2
+
+
+def _onto_problem(onto):
+    """Return why multirepo refuses onto, or None. It must be a ref name,
+    as ``git check-ref-format --allow-onelevel`` accepts, that is not 4 to
+    64 hex digits, since a commit id names a commit in one member only.
+
+    """
+    proc = subprocess.run(
+        ["git", "check-ref-format", "--allow-onelevel", onto],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return f"--onto {onto} is not a ref name"
+    if _HEX.fullmatch(onto):
+        return (
+            f"--onto {onto} reads as a commit id. Name a ref, as "
+            f"refs/heads/{onto} for a branch of that name"
+        )
+    return None
+
+
+def _restack_args(clargs, args):
+    """Return the top branch restack args name, whether they hold
+    --dry-run and their --onto, or the refusal status.
+
+    """
+    if clargs.jobs is not None:
+        return _restack_refusal("-j cannot be used with restack")
+    try:
+        _refuse_reserved(args)
+    except GitProjectError as error:
+        print(error.message)
+        return 2
+    parsed = clargs.restack_parser.parser.parse_args(args)
+    refused = [
+        option
+        for option, value in (
+            ("--upstream", parsed.upstream),
+            ("--continue", parsed.continue_),
+            ("--skip", parsed.skip),
+            ("--abort", parsed.abort),
+        )
+        if value
+    ]
+    if refused:
+        return _restack_refusal(
+            f"multirepo cannot pass {', '.join(refused)} to restack. Resume "
+            f"with restack --continue in the member that stopped, then run "
+            f"the same multirepo command again"
+        )
+    if parsed.onto:
+        problem = _onto_problem(parsed.onto)
+        if problem:
+            return _restack_refusal(f"multirepo refuses {problem}")
+    if not parsed.branch:
+        return _restack_refusal(
+            "multirepo restack needs the top <branch>, since each member "
+            "runs in its umbrella"
+        )
+    branch = parsed.branch
+    ref = (
+        branch if branch.startswith("refs/heads/") else f"refs/heads/{branch}"
+    )
+    return ref, parsed.dry_run, parsed.onto
+
+
+def _has_branch(resolution, ref):
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(resolution.umbrella),
+            "show-ref",
+            "--verify",
+            "--quiet",
+            ref,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _onto_ref(resolution, onto):
+    """Return the full ref onto names in resolution's umbrella, or None."""
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(resolution.umbrella),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            onto,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    name = result.stdout.strip()
+    if result.returncode == 0 and name.startswith("refs/"):
+        return name
+    return None
+
+
+def _restack_status(tasks):
+    """Return the worst restack status among tasks. Death by a signal is
+    the worst, and reads as restack's failure status.
+
+    """
+    order = (0, 1, 2, 3, 4, 255)
+
+    def rank(rc):
+        if rc < 0:
+            return len(order) + 1
+        return order.index(rc) if rc in order else len(order) - 1
+
+    codes = [4 if task.error else task.rc for task in tasks]
+    codes = [rc for rc in codes if rc is not None]
+    if not codes:
+        return 0
+    worst = max(codes, key=rank)
+    return 4 if worst < 0 else worst
 
 
 def _options(args):
@@ -855,8 +994,14 @@ def command_multirepo(git, gitproject, project, clargs):
     args = command[len(prefix) :]
     is_add = prefix == _WORKTREE_ADD
     is_rm = prefix == _WORKTREE_RM
+    is_restack = prefix == _RESTACK
     if is_add or is_rm:
         _refuse_reserved(args)
+    if is_restack:
+        restack = _restack_args(clargs, args)
+        if isinstance(restack, int):
+            return restack
+        restack_ref, dry_run, onto = restack
 
     if clargs.jobs is not None:
         if prefix == _RUN:
@@ -878,6 +1023,17 @@ def command_multirepo(git, gitproject, project, clargs):
     active = [r for r in resolutions if r.state == "ok"]
     if not active:
         raise GitProjectError(f"No member of set {clargs.set} can run")
+    if is_restack:
+        # Such a member has nothing to restack.
+        lacking = [r for r in active if not _has_branch(r, restack_ref)]
+        for r in lacking:
+            print(f"Skipping {r.member.name}: it has no {restack_ref}")
+            skipped.append((r.member.name, "(no branch)"))
+        active = [r for r in active if r not in lacking]
+        if not active:
+            return _restack_refusal(
+                f"No member of set {clargs.set} has {restack_ref}"
+            )
 
     add_args = None
     if is_add:
@@ -909,6 +1065,23 @@ def command_multirepo(git, gitproject, project, clargs):
             for name, oid in oids.items()
         }
 
+    if is_restack and onto:
+        # A name git resolves to a commit, as describe output, names a
+        # commit in one member only.
+        for r in active:
+            if _onto_ref(r, onto) is None:
+                problems[r.member.name] = (
+                    f"--onto {onto} does not name a ref in {r.member.name}"
+                )
+        if dry_run and problems:
+            for name, problem in problems.items():
+                print(f"== {name}")
+                print(problem)
+            return _restack_refusal(
+                f"--onto failed in {len(problems)} of {len(active)} "
+                f"members, so nothing ran"
+            )
+
     injected = ["--multirepo", clargs.set] if is_add or is_rm else []
 
     def tasks(check):
@@ -926,7 +1099,9 @@ def command_multirepo(git, gitproject, project, clargs):
     work = tasks(check=False)
     try:
         with _Cancel() as cancel:
-            if is_add or is_rm:
+            # A dry run writes nothing, and each member checks itself
+            # before it prints its plan.
+            if is_add or is_rm or (is_restack and not dry_run):
                 checks = tasks(check=True)
                 _run(checks, clargs.jobs, cancel, capture=True)
                 if cancel.cancelled:
@@ -942,10 +1117,13 @@ def command_multirepo(git, gitproject, project, clargs):
                             print(problems[task.member])
                         if not task.ok():
                             _print_block(task)
-                    raise GitProjectError(
+                    message = (
                         f"Preflight failed in {len(failed)} of "
                         f"{len(checks)} members, so nothing ran"
                     )
+                    if is_restack:
+                        return _restack_refusal(message)
+                    raise GitProjectError(message)
 
             _run(
                 work,
@@ -953,6 +1131,13 @@ def command_multirepo(git, gitproject, project, clargs):
                 cancel,
                 capture=clargs.jobs is not None,
                 on_done=_print_block,
+                # A conflict or a failure needs the user before the next
+                # member moves.
+                stop=(
+                    (lambda task: task.error or task.rc not in (0, 1))
+                    if is_restack
+                    else None
+                ),
             )
     finally:
         _close_outputs(checks)
@@ -969,6 +1154,8 @@ def command_multirepo(git, gitproject, project, clargs):
 
     if cancel.cancelled:
         return cancel.exit_status()
+    if is_restack:
+        return _restack_status(work)
     return 0 if all(task.ok() for task in work) else 1
 
 
@@ -1139,8 +1326,8 @@ class MultirepoPlugin(Plugin):
     them, multirepo runs ``git <project> <command> <arg>...`` as a separate
     process, in the member's umbrella. The commands it runs are ``worktree
     add``, ``worktree rm``, ``worktree config``, ``branch status``, ``branch
-    prune``, ``config`` and ``run``. It refuses any other command before
-    anything runs.
+    prune``, ``config``, ``run`` and ``restack``. It refuses any other
+    command before anything runs.
 
     Before anything runs, the root of every member must be an umbrella whose
     ``origin`` url is the member's url, ignoring one trailing ``/`` and one
@@ -1166,6 +1353,23 @@ class MultirepoPlugin(Plugin):
     add`` it gives the ``worktree rm`` that undoes it. For a failed one it
     says which of the branch, the record, the worktree and its path exist.
     The exit status is non-zero when any member failed.
+
+    ``restack`` must name the top <branch>, since each member runs in its
+    umbrella. A member without that branch is skipped and does not fail
+    the set. multirepo first runs ``restack --check`` in every member and
+    exits with status 2, running nothing, when any check fails. The
+    members then run one at a time, and the first that exits with a
+    status other than 0 or 1, as for a conflict, stops the set. The exit
+    status is the worst member's, and a member killed by a signal counts
+    as the worst and gives 4. To resume, run ``restack --continue`` in the
+    member that stopped, then the same multirepo command again, which
+    leaves the finished members alone. With ``--exec`` or ``--autosquash``
+    it rebases them again and runs the command again. ``--dry-run`` skips
+    the ``--check`` run, since each member checks itself and nothing is
+    written. ``--onto`` must name a ref in each member, and is refused
+    when it is not a ref name or is 4 to 64 hex digits, as a commit id
+    is. ``-j``, ``--upstream``, ``--continue``, ``--skip`` and
+    ``--abort`` are refused with restack.
 
     The members run one at a time by default, attached to the terminal,
     each after a ``== <member>`` line. ``-j <n>`` runs up to <n> of them at
@@ -1205,6 +1409,7 @@ class MultirepoPlugin(Plugin):
 
     See also::
 
+      restack
       set
       worktree
 
@@ -1262,11 +1467,13 @@ class MultirepoPlugin(Plugin):
     def modify_arguments(
         self, git, gitproject, project, parser_manager, plugin_manager
     ):
-        """Give 'git-project multirepo' the worktree add parser."""
+        """Give 'git-project multirepo' the worktree add and restack
+        parsers."""
         multirepo_parser = parser_manager.find_parser("multirepo")
         # It reads worktree add's arguments the way the children will.
         multirepo_parser.set_defaults(
-            worktree_add_parser=parser_manager.find_parser("worktree-add")
+            worktree_add_parser=parser_manager.find_parser("worktree-add"),
+            restack_parser=parser_manager.find_parser("restack"),
         )
 
 

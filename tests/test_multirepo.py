@@ -1851,3 +1851,304 @@ def test_multirepo_parallel_sigint_reaches_the_work_phase_as_sigint(
     lines = out.splitlines()
     for name in members:
         assert any(line.split()[:2] == [name, "killed"] for line in lines), out
+
+
+# restack
+
+
+def _restack_member(mr, name, text=None):
+    """Make an umbrella for name with a branch top on master in its own
+    worktree. With text, top's commit writes it to the file the remote's
+    first commit made, so it conflicts with _advance.
+
+    """
+    member = mr.umbrella(name)
+    store = str(member.store)
+    for key, value in (
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+    ):
+        _git("--git-dir", store, "config", key, value)
+    _git("--git-dir", store, "fetch", "-q", "origin")
+    member.top = member.root / "top"
+    _git(
+        "--git-dir",
+        store,
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "top",
+        str(member.top),
+        "master",
+    )
+    file = f"{name}0.txt" if text is not None else "top.txt"
+    (member.top / file).write_text(text or "top\n")
+    _git("-C", str(member.top), "add", file)
+    _git("-C", str(member.top), "commit", "-q", "-m", f"top of {name}")
+    return member
+
+
+def _advance(mr, member, name):
+    """Add a commit to the remote's master, which writes the file its first
+    commit made, and fetch it into member.
+
+    """
+    repo = pygit2.Repository(mr.urls[name])
+    parent = repo.revparse_single("refs/heads/master")
+    builder = repo.TreeBuilder(parent.tree)
+    builder.insert(
+        f"{name}0.txt", repo.create_blob("remote\n"), pygit2.GIT_FILEMODE_BLOB
+    )
+    signature = pygit2.Signature("Alice Author", "alice@authors.tld", 9000)
+    repo.create_commit(
+        "refs/heads/master",
+        signature,
+        signature,
+        "advance",
+        builder.write(),
+        [parent.id],
+    )
+    _git("--git-dir", str(member.store), "fetch", "-q", "origin")
+
+
+def _on_master(member):
+    store = str(member.store)
+    master = _git("--git-dir", store, "rev-parse", "origin/master").strip()
+    base = _git("--git-dir", store, "merge-base", "top", "origin/master")
+    return base.strip() == master
+
+
+def _restack_set(mr, *names, conflict=()):
+    mr.define(*names)
+    members = {}
+    for name in names:
+        text = "top\n" if name in conflict else None
+        members[name] = _restack_member(mr, name, text)
+        _advance(mr, members[name], name)
+    return members
+
+
+def _summary(result, name):
+    return next(
+        line.split()[1:]
+        for line in result.stdout.splitlines()
+        if line.split()[:1] == [name]
+    )
+
+
+def test_multirepo_restack(mr):
+    members = _restack_set(mr, "alpha", "beta")
+
+    result = mr.run("multirepo", "tools", "restack", "top")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    for member in members.values():
+        assert _on_master(member)
+
+
+def test_multirepo_restack_stops_at_a_conflict(mr, monkeypatch):
+    monkeypatch.setenv("GIT_EDITOR", "true")
+    members = _restack_set(mr, "alpha", "beta", conflict=("alpha",))
+
+    result = mr.run("multirepo", "tools", "restack", "top")
+
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert _summary(result, "beta") == ["not", "run"]
+    assert not _on_master(members["beta"])
+
+    alpha = members["alpha"]
+    (alpha.top / "alpha0.txt").write_text("resolved\n")
+    _git("-C", str(alpha.top), "add", "alpha0.txt")
+    result = mr.run("restack", "--continue", cwd=alpha.top)
+    assert result.returncode == 1, result.stdout + result.stderr
+
+    result = mr.run("multirepo", "tools", "restack", "top")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    for member in members.values():
+        assert _on_master(member)
+
+
+def test_multirepo_restack_preflight_refusal(mr):
+    members = _restack_set(mr, "alpha", "beta")
+    (members["beta"].top / "top.txt").write_text("dirty\n")
+
+    result = mr.run("multirepo", "tools", "restack", "top")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "Preflight failed in 1 of 2 members" in result.stdout
+    assert "has tracked changes" in result.stdout
+    assert not _on_master(members["alpha"])
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("-j", "2", "tools", "restack", "top"), "-j cannot be used"),
+        (("tools", "restack"), "needs the top <branch>"),
+        (("tools", "restack", "--continue"), "cannot pass --continue"),
+        (("tools", "restack", "--skip"), "cannot pass --skip"),
+        (("tools", "restack", "--abort"), "cannot pass --abort"),
+        (("tools", "restack", "--onto", "abcd", "top"), "reads as a commit"),
+        (("tools", "restack", "--onto", "x~1", "top"), "is not a ref name"),
+        (("tools", "restack", "--upstream", "x", "top"), "--upstream"),
+        (("tools", "restack", "--check", "top"), "passes --check itself"),
+    ],
+)
+def test_multirepo_restack_refusals(mr, args, message):
+    members = _restack_set(mr, "alpha")
+
+    result = mr.run("multirepo", *args)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert message in result.stdout
+    assert not _on_master(members["alpha"])
+
+
+def test_multirepo_restack_dry_run(mr):
+    members = _restack_set(mr, "alpha", "beta")
+    before = {
+        name: _git("--git-dir", str(m.store), "for-each-ref")
+        for name, m in members.items()
+    }
+
+    result = mr.run("multirepo", "tools", "restack", "--dry-run", "top")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name, member in members.items():
+        refs = _git("--git-dir", str(member.store), "for-each-ref")
+        assert refs == before[name]
+        assert not (member.store / "project-restack").exists()
+
+
+def test_multirepo_restack_onto_a_ref(mr):
+    members = _restack_set(mr, "alpha", "beta")
+
+    result = mr.run(
+        "multirepo", "tools", "restack", "--onto", "origin/master", "top"
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    for member in members.values():
+        assert _on_master(member)
+
+
+def test_multirepo_restack_refuses_onto_a_commit_id(mr):
+    members = _restack_set(mr, "alpha", "beta")
+    store = str(members["alpha"].store)
+    oid = _git("--git-dir", store, "rev-parse", "origin/master").strip()
+
+    result = mr.run("multirepo", "tools", "restack", "--onto", oid, "top")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "reads as a commit id" in result.stdout
+    for member in members.values():
+        assert not _on_master(member)
+
+
+@pytest.mark.parametrize("dry_run", [(), ("--dry-run",)])
+def test_multirepo_restack_refuses_onto_a_describe_name(mr, dry_run):
+    members = _restack_set(mr, "alpha", "beta")
+    store = str(members["alpha"].store)
+    short = _git("--git-dir", store, "rev-parse", "--short", "origin/master")
+    onto = f"v1-g{short.strip()}"
+
+    result = mr.run(
+        "multirepo", "tools", "restack", *dry_run, "--onto", onto, "top"
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert f"--onto {onto} does not name a ref in alpha" in result.stdout
+    assert "of 2 members, so nothing ran" in result.stdout
+    for member in members.values():
+        assert not _on_master(member)
+
+
+def test_multirepo_restack_onto_a_ref_one_member_lacks(mr):
+    members = _restack_set(mr, "alpha", "beta")
+    store = str(members["alpha"].store)
+    _git("--git-dir", store, "branch", "base", "origin/master")
+
+    result = mr.run("multirepo", "tools", "restack", "--onto", "base", "top")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "Preflight failed in 1 of 2 members" in result.stdout
+    for member in members.values():
+        assert not _on_master(member)
+
+
+def test_multirepo_restack_skips_a_member_without_the_branch(mr):
+    mr.define("alpha", "beta")
+    alpha = _restack_member(mr, "alpha")
+    _advance(mr, alpha, "alpha")
+    mr.umbrella("beta")
+
+    result = mr.run("multirepo", "tools", "restack", "top")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _summary(result, "beta") == ["skipped", "(no", "branch)"]
+    assert _on_master(alpha)
+
+
+def test_multirepo_restack_needs_a_member_with_the_branch(mr):
+    mr.define("alpha")
+    mr.umbrella("alpha")
+
+    result = mr.run("multirepo", "tools", "restack", "top")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+
+
+def _third_member(mr):
+    path = Path(mr.urls["alpha"]).parent / "gamma.git"
+    _make_remote(path, "gamma", (1700, 2700, 3700))
+    mr.urls["gamma"] = str(path)
+
+
+def test_multirepo_restack_member_refusal_stops_the_set(mr):
+    _third_member(mr)
+    members = _restack_set(mr, "alpha", "beta", "gamma")
+    state = members["beta"].store / "project-restack"
+    _git(
+        "--git-dir",
+        str(members["alpha"].store),
+        "config",
+        "project.restack.postmove",
+        f"mkdir -p {state} && echo {{}} > {state}/state.json",
+    )
+
+    result = mr.run("multirepo", "tools", "restack", "top")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert _summary(result, "beta") == ["failed", "(2)"]
+    assert _summary(result, "gamma") == ["not", "run"]
+    assert not _on_master(members["gamma"])
+
+
+def test_multirepo_restack_member_killed_by_a_signal(mr):
+    members = _restack_set(mr, "alpha", "beta")
+    _git(
+        "--git-dir",
+        str(members["alpha"].store),
+        "config",
+        "project.restack.postmove",
+        "kill -KILL $PPID",
+    )
+
+    result = mr.run("multirepo", "tools", "restack", "top")
+
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert _summary(result, "alpha")[:2] == ["killed", "by"]
+    assert _summary(result, "beta") == ["not", "run"]
+
+
+def test_restack_status_ranks_a_signal_worst():
+    def task(rc):
+        return multirepo._Task("m", [], "/", rc=rc)
+
+    assert multirepo._restack_status([task(0), task(1)]) == 1
+    assert multirepo._restack_status([task(3), task(None)]) == 3
+    assert multirepo._restack_status([task(255), task(4)]) == 255
+    assert multirepo._restack_status([task(255), task(-9)]) == 4

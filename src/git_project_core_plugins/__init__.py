@@ -38,6 +38,7 @@ git repositories. These plugins include commands to:
 #. Associate artifacts with a project
 #. Show extended help for a command
 #. Run a command in every repository of a set
+#. Rebase a stack of branches checked out in worktrees
 
 These plugins add a number of commands to git-project. Each command has an
 associated ``--help`` option to describe its function and options. There is
@@ -135,6 +136,7 @@ from .config import ConfigPlugin
 from .help import Help, HelpPlugin
 from .init import InitPlugin
 from .multirepo import MultirepoPlugin, SetPlugin
+from .restack import RestackPlugin
 from .run import RunPlugin
 from .worktree import Worktree, WorktreePlugin
 
@@ -148,6 +150,7 @@ __all__ = [
     "HelpPlugin",
     "InitPlugin",
     "MultirepoPlugin",
+    "RestackPlugin",
     "RunPlugin",
     "SetPlugin",
     "Worktree",

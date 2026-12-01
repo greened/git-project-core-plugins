@@ -21,6 +21,9 @@
 # You should have received a copy of the GNU Affero General Public License along
 # with git-project. If not, see <https://www.gnu.org/licenses/>.
 
+import os
+
+from git_project import GitProjectError
 from git_project.commandline import add_version_argument
 
 # Each of these points git somewhere other than the repository the command was
@@ -37,6 +40,24 @@ _GIT_REDIRECT_VARS = (
     "GIT_CONFIG_COUNT",
     "GIT_NAMESPACE",
 )
+
+# Files and directories git leaves in a gitdir while an operation is under
+# way.
+_IN_PROGRESS = (
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+)
+
+
+def _refuse_redirect_vars():
+    found = [var for var in _GIT_REDIRECT_VARS if var in os.environ]
+    if found:
+        raise GitProjectError(f"Refusing to run with {', '.join(found)} set")
 
 
 def add_plugin_version_argument(parser):

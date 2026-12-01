@@ -69,6 +69,11 @@ multirepo
 
 .. autoclass:: git_project_core_plugins.multirepo.MultirepoPlugin
 
+restack
+-------
+
+.. autoclass:: git_project_core_plugins.restack.RestackPlugin
+
 run
 ---
 
