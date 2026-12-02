@@ -31,6 +31,24 @@ ChangeLog
 `Unreleased`_
 -------------
 
+`0.1.5`_ - 2026-12-01
+---------------------
+Added
+.....
+- ``init --worktree`` of a repository with no refs, whose remote has none either, now adds the main worktree on an unborn branch, the one the repository's HEAD names. Before, it failed because the repository had no branches. If either has a ref, it still fails, with a message that says so. Needs git-project 0.1.5.
+- ``multirepo`` runs ``restack`` too. It checks every member first, skips a member without the branch, and stops at the first member that conflicts or fails.
+- New ``restack`` command that rebases a stack of branches, each in the worktree that has it checked out, onto a moved base. A branch no worktree has checked out moves with the branch above it. ``--continue``, ``--skip`` and ``--abort`` resume or undo a run that stopped at a conflict, and ``--abort`` puts every branch that moved back at its old tip. At the end it compares each branch's own commits before and after the move, and its exit status tells a script whether every patch is unchanged.
+
+Changed
+.......
+- In the umbrella layout, ``worktree add release/1`` now puts the worktree in ``release-1`` and names its record ``release-1``, as ``worktree migrate`` does. ``clone --worktree`` and ``init --worktree`` do the same for a main branch with a ``/``. Before, the worktree went in ``release/1`` with the record ``1``. Worktrees made that way keep their directories and records, and commands still find them. An absolute path, or one that starts with ``..``, is used as given. A relative path with ``..`` in the middle, such as ``x/../../y``, now goes in the umbrella under its flat name rather than outside it. A name that would share a directory or record with another, such as ``a/b`` beside ``a-b``, is refused.
+
+Fixed
+.....
+- ``clone --worktree`` of a remote that has refs but no branch, such as one with only tags, now fails with a message that says so and leaves nothing behind. Before, it added a main worktree on an unborn branch that shared no history with those refs.
+- ``worktree rm`` of a nested worktree in the umbrella layout removes each parent directory it leaves empty, up to the umbrella.
+- ``worktree rm`` now finds git's worktree by its directory and prunes that one. ``worktree migrate`` names a record after its branch while git keeps the name the worktree was added under, so the two names can differ. Before, ``rm`` looked up git's worktree by the record's name, and then refused, or left git's worktree behind.
+
 `0.1.4`_ - 2026-11-21
 ---------------------
 Fixed
@@ -315,7 +333,8 @@ Fixed
   404. Issues named ``unknown/greened``, a leftover from hatch's project
   template, and Documentation misspelled the package name.
 
-.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.1.4...HEAD
+.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.1.5...HEAD
+.. _0.1.5: https://github.com/greened/git-project-core-plugins/compare/v0.1.4...v0.1.5
 .. _0.1.4: https://github.com/greened/git-project-core-plugins/compare/v0.1.3...v0.1.4
 .. _0.1.3: https://github.com/greened/git-project-core-plugins/compare/v0.1.2...v0.1.3
 .. _0.1.2: https://github.com/greened/git-project-core-plugins/compare/v0.1.1...v0.1.2

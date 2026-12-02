@@ -1,1 +1,0 @@
-``init --worktree`` of a repository with no refs, whose remote has none either, now adds the main worktree on an unborn branch, the one the repository's HEAD names. Before, it failed because the repository had no branches. If either has a ref, it still fails, with a message that says so. Needs git-project 0.1.5.
