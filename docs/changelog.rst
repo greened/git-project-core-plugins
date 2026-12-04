@@ -31,6 +31,12 @@ ChangeLog
 `Unreleased`_
 -------------
 
+`0.1.6`_ - 2026-12-04
+---------------------
+Fixed
+.....
+- A run alias whose name clashes with another command no longer makes every command fail with ``Parser key conflict`` or ``conflicting subparser``. The other command may be a core plugin's command such as ``restack``, a command's alias such as ``mr``, a subcommand's internal key such as ``worktree-add`` or a ``config`` subcommand's key such as ``worktree-config``. A command that a plugin adds after the run aliases are added can still clash. The other command keeps the name, and each command prints a warning. When git reports the file that sets the alias, the warning gives the ``git config --file`` command that removes it. Otherwise it gives the command for the repository's config and says which flag to add. ``run --make-alias`` rejects such a name, and reports a name that is already a run alias.
+
 `0.1.5`_ - 2026-12-01
 ---------------------
 Added
@@ -333,7 +339,8 @@ Fixed
   404. Issues named ``unknown/greened``, a leftover from hatch's project
   template, and Documentation misspelled the package name.
 
-.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.1.5...HEAD
+.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.1.6...HEAD
+.. _0.1.6: https://github.com/greened/git-project-core-plugins/compare/v0.1.5...v0.1.6
 .. _0.1.5: https://github.com/greened/git-project-core-plugins/compare/v0.1.4...v0.1.5
 .. _0.1.4: https://github.com/greened/git-project-core-plugins/compare/v0.1.3...v0.1.4
 .. _0.1.3: https://github.com/greened/git-project-core-plugins/compare/v0.1.2...v0.1.3
