@@ -23,12 +23,18 @@
 
 import os
 import re
+import shlex
+import subprocess
 from pathlib import Path
 
 import git_project
+import pytest
 from git_project.test_support import check_config_file
 
-from git_project_core_plugins import RunPlugin
+from git_project_core_plugins import ConfigPlugin, RunPlugin, WorktreePlugin
+from git_project_core_plugins import config as config_module
+from git_project_core_plugins import run as run_module
+from git_project_core_plugins.run import RunConfig
 
 
 def make_script(*paths, status=0):
@@ -513,3 +519,244 @@ def test_run_option_braces_are_not_evaluated(git_project_runner, git):
     git_project_runner.run(".*", ".*", "run", "all", code)
 
     assert not (workdir / "ran_eval").exists()
+
+
+def test_run_alias_named_like_a_plugin_is_skipped(script_runner, git):
+    workdir = git.get_working_copy_root()
+
+    project = git_project.Project.get(git, "project")
+    RunConfig.get(git, project).add_item("alias", "restack")
+
+    warning = (
+        'warning: run alias "restack" is not available because a command of '
+        "that name exists. Remove it with: "
+    )
+
+    # The built-in keeps the name.
+    result = script_runner.run(
+        ["git-project", "restack", "--help"], cwd=workdir
+    )
+    assert result.success, result.stderr
+    assert "usage: git-project restack" in result.stdout
+    assert result.stderr.startswith(warning), result.stderr
+
+    # The printed command names the file that sets the alias, and removes it.
+    command = shlex.split(result.stderr[len(warning) :])
+    assert command[:3] == ["git", "config", "--file"]
+    assert Path(command[3]).is_absolute()
+    assert command[4:] == ["--unset-all", "project.run.alias", "^restack$"]
+    subprocess.run(command, cwd=workdir, check=True)
+
+    result = script_runner.run(
+        ["git-project", "restack", "--help"], cwd=workdir
+    )
+    assert result.success, result.stderr
+    assert "warning" not in result.stderr
+
+
+@pytest.mark.parametrize("include", [False, True])
+def test_run_alias_unset_hint_from_a_subdirectory(script_runner, git, include):
+    workdir = Path(git.get_working_copy_root())
+    subdir = workdir / "sub"
+    subdir.mkdir()
+
+    if include:
+        # git reports a relative include's origin relative to the top level.
+        (workdir / ".git" / "inc.cfg").write_text(
+            '[project "run"]\n\talias = restack\n'
+        )
+        with open(workdir / ".git" / "config", "a") as config:
+            config.write("[include]\n\tpath = inc.cfg\n")
+    else:
+        project = git_project.Project.get(git, "project")
+        RunConfig.get(git, project).add_item("alias", "restack")
+
+    warning = (
+        'warning: run alias "restack" is not available because a command of '
+        "that name exists. Remove it with: "
+    )
+
+    result = script_runner.run(
+        ["git-project", "restack", "--help"], cwd=subdir
+    )
+    assert result.success, result.stderr
+    assert result.stderr.startswith(warning), result.stderr
+
+    command = shlex.split(result.stderr[len(warning) :])
+    assert Path(command[3]).is_file(), command
+    subprocess.run(command, cwd=subdir, check=True)
+
+    result = script_runner.run(
+        ["git-project", "restack", "--help"], cwd=subdir
+    )
+    assert result.success, result.stderr
+    assert "warning" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "alias", ["add", "mr", "worktree-add", "worktree-config"]
+)
+def test_run_alias_named_like_a_command_is_skipped(
+    git_project_runner, git, alias
+):
+    workdir = git.get_working_copy_root()
+
+    git_project_runner.chdir(workdir)
+
+    project = git_project.Project.get(git, "project")
+    RunConfig.get(git, project).add_item("alias", alias)
+
+    warning = re.escape(f'warning: run alias "{alias}" is not available')
+
+    # An unrelated command still works and warns.
+    git_project_runner.run(".*", warning, "add", "run", "hi", "echo hi")
+    git_project_runner.run("echo hi", warning, "run", "hi")
+
+
+def test_run_alias_unset_hint_without_origin(monkeypatch):
+    def fail(*args, **kwargs):
+        raise Exception("git config failed")
+
+    monkeypatch.setattr(run_module, "capture_command", fail)
+
+    assert RunPlugin._unset_hint("project.run.alias", "mr") == (
+        "Remove it with: git config --unset-all project.run.alias '^mr$', "
+        "adding --global, --system or --file <path> when the repository's "
+        "config does not set it, or dropping the -c that gives it."
+    )
+
+
+def test_run_alias_unset_hint_in_a_bare_repository(tmp_path, monkeypatch):
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    with open(bare / "config", "a") as config:
+        config.write('[project "run"]\n\talias = mr\n')
+
+    monkeypatch.chdir(bare / "refs")
+    hint = RunPlugin._unset_hint("project.run.alias", "mr")
+
+    command = shlex.split(hint[len("Remove it with: ") :])
+    assert command[:3] == ["git", "config", "--file"]
+    assert Path(command[3]).samefile(bare / "config"), command
+
+
+@pytest.mark.parametrize("name", ["restack", "add", "mr", "worktree-add"])
+def test_run_make_alias_refuses_a_command_name(git_project_runner, git, name):
+    workdir = git.get_working_copy_root()
+
+    git_project_runner.chdir(workdir)
+
+    git_project_runner.expect_fail = True
+    git_project_runner.run(
+        re.escape(f'Cannot make alias "{name}" because a command'),
+        ".*",
+        "run",
+        "--make-alias",
+        name,
+    )
+
+    check_config_file("project.run", "alias", set(), section_present=False)
+
+
+def test_run_make_alias_names_an_existing_alias(git_project_runner, git):
+    workdir = git.get_working_copy_root()
+
+    git_project_runner.chdir(workdir)
+
+    git_project_runner.run("", "", "run", "--make-alias", "build")
+    git_project_runner.run(
+        re.escape('"build" is already a run alias'),
+        "",
+        "run",
+        "--make-alias",
+        "build",
+    )
+
+    check_config_file("project.run", "alias", {"build"})
+
+
+def test_run_alias_named_like_a_later_plugin_is_skipped(
+    git, gitproject, project, parser_manager, plugin_manager, capsys
+):
+    class LatePlugin(git_project.Plugin):
+        def __init__(self):
+            super().__init__("zzlate")
+
+        def add_arguments(
+            self, git, gitproject, project, parser_manager, plugin_manager
+        ):
+            parser = git_project.add_top_level_command(
+                parser_manager,
+                "zzlate",
+                "zzlate",
+                aliases=["zz"],
+                help="A late command",
+            )
+            parser.set_defaults(func="zzlate")
+            parser_manager.add_subparser(
+                parser, "zzlate-command", help="zzlate commands"
+            )
+
+    run_config = RunConfig.get(git, project)
+    for alias in ("zzlate", "zz", "worktree-config", "build"):
+        run_config.add_item("alias", alias)
+
+    # Run comes first, so its modify_arguments runs before config's
+    # modify_arguments adds worktree-config.
+    plugin_manager.plugins = [
+        RunPlugin(),
+        LatePlugin(),
+        WorktreePlugin(),
+        ConfigPlugin(),
+    ]
+    for plugin in plugin_manager.iterplugins():
+        plugin.add_arguments(
+            git, gitproject, project, parser_manager, plugin_manager
+        )
+    for plugin in plugin_manager.iterplugins():
+        plugin.modify_arguments(
+            git, gitproject, project, parser_manager, plugin_manager
+        )
+
+    err = capsys.readouterr().err
+    for alias in ("zzlate", "zz", "worktree-config"):
+        assert f'run alias "{alias}" is not available' in err
+
+    assert parser_manager.parse_args(["zzlate"]).func == "zzlate"
+    assert parser_manager.parse_args(["zz"]).func == "zzlate"
+
+    # A skipped alias has no class, so config gives the other command no
+    # config subcommand for it.
+    assert parser_manager.find_parser("zzlate-config") is None
+
+    clargs = parser_manager.parse_args(["worktree", "config", "w", "name"])
+    assert clargs.func is config_module.command_config
+
+    assert parser_manager.find_parser("build") is not None
+    assert parser_manager.find_parser("add-build") is not None
+
+
+def test_run_alias_gets_no_config_subcommand_when_config_runs_first(
+    git, gitproject, project, parser_manager, plugin_manager
+):
+    run_config = RunConfig.get(git, project)
+    run_config.add_item("alias", "build")
+
+    # The installed entry-point order. Config adds a config subcommand only
+    # under a <command>-command subparser, and no alias has one, so an alias
+    # never had one to lose.
+    plugin_manager.plugins = [ConfigPlugin(), RunPlugin(), WorktreePlugin()]
+    for plugin in plugin_manager.iterplugins():
+        plugin.add_arguments(
+            git, gitproject, project, parser_manager, plugin_manager
+        )
+    for plugin in plugin_manager.iterplugins():
+        plugin.modify_arguments(
+            git, gitproject, project, parser_manager, plugin_manager
+        )
+
+    assert parser_manager.find_parser("build") is not None
+    assert parser_manager.find_parser("build-config") is None
+
+    clargs = parser_manager.parse_args(["worktree", "config", "w", "name"])
+    assert clargs.func is config_module.command_config

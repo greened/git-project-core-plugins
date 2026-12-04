@@ -32,15 +32,18 @@ git-project run <name> [<option>...]
 """
 
 import argparse
+import os
 import re
 import secrets
 import shlex
+import sys
 
 from git_project import (
     ConfigObject,
     GitProjectError,
     Plugin,
     RunnableConfigObject,
+    capture_command,
     get_or_add_top_level_command,
     run_command_with_shell,
 )
@@ -111,7 +114,8 @@ class RunPlugin(Plugin):
     The add run command associates a command string with a name, and rm run
     removes it. The run command itself invokes the command string via a shell.
     With --make-alias, run registers a new command, such as ``build``, that
-    works like run. For example::
+    works like run. The name of an existing command, such as ``add``, cannot be
+    an alias. For example::
 
       git <project> run --make-alias build
       git <project> add build all "make -C {git_workdir} all"
@@ -348,6 +352,14 @@ class RunPlugin(Plugin):
         def command_run(git, gitproject, project, clargs):
             """Implement git-project run"""
             if clargs.make_alias:
+                if clargs.name != "run" and clargs.name in self.classes:
+                    print(f'"{clargs.name}" is already a run alias')
+                    return None
+                if self._name_is_taken(clargs.name, parser_manager):
+                    raise GitProjectError(
+                        f'Cannot make alias "{clargs.name}" because a command '
+                        "of that name exists. Choose another name."
+                    )
                 run_config = RunConfig.get(git, project)
                 run_config.add_item("alias", clargs.name)
             else:
@@ -436,20 +448,148 @@ class RunPlugin(Plugin):
         )
 
     def add_arguments(
-        self, git, gitproject, project, parser_manager, plugin_manage
+        self, git, gitproject, project, parser_manager, plugin_manager
     ):
         """Add arguments for 'git-project run.'"""
         if git.has_repo():
-            # Get the global run ConfigObject and add any aliases.
-            run_config = RunConfig.get(git, project)
-            for alias in run_config.iter_multival("alias"):
+            self._add_alias_arguments(
+                git,
+                gitproject,
+                project,
+                parser_manager,
+                self.classes["run"],
+            )
 
-                alias_class = self._make_alias_class(alias)
-
-            for alias_class in self.iterclasses():
-                self._add_alias_arguments(
-                    git, gitproject, project, parser_manager, alias_class
+    def modify_arguments(
+        self, git, gitproject, project, parser_manager, plugin_manager
+    ):
+        """Add a command for each run alias."""
+        if not git.has_repo():
+            return
+        # Here every plugin's add_arguments has run, so an alias cannot take
+        # a name a plugin registers there, whatever the plugin order.
+        run_config = RunConfig.get(git, project)
+        for alias in run_config.iter_multival("alias"):
+            if alias in self.classes:
+                continue
+            if self._name_is_taken(alias, parser_manager):
+                # A skipped alias gets no class, so config adds nothing
+                # for it.
+                print(
+                    f'warning: run alias "{alias}" is not available because '
+                    "a command of that name exists. "
+                    + self._unset_hint(
+                        run_config.get_section() + ".alias", alias
+                    ),
+                    file=sys.stderr,
                 )
+                continue
+            self._add_alias_arguments(
+                git,
+                gitproject,
+                project,
+                parser_manager,
+                self._make_alias_class(alias),
+            )
+
+    @staticmethod
+    def _unset_hint(key, alias):
+        # The alias may come from any config file git reads, so name the
+        # file that sets it.
+        pattern = "^" + re.escape(alias) + "$"
+        try:
+            output = capture_command(
+                [
+                    "git",
+                    "config",
+                    "--show-scope",
+                    "--show-origin",
+                    "-z",
+                    "--get-all",
+                    key,
+                    pattern,
+                ],
+                show_error=False,
+            ).decode()
+        except Exception:
+            output = ""
+        # Each value prints as scope, origin and value, each ending in NUL.
+        fields = output.split("\0")[:-1]
+        origins = list(dict.fromkeys(fields[1::3]))
+        if origins and all(origin.startswith("file:") for origin in origins):
+            paths = [origin[len("file:") :] for origin in origins]
+            if not all(os.path.isabs(path) for path in paths):
+                base = RunPlugin._origin_base()
+                paths = [os.path.join(base, path) for path in paths]
+            commands = [
+                shlex.join(
+                    [
+                        "git",
+                        "config",
+                        "--file",
+                        path,
+                        "--unset-all",
+                        key,
+                        pattern,
+                    ]
+                )
+                for path in paths
+            ]
+            return "Remove it with: " + " && ".join(commands)
+        command = shlex.join(["git", "config", "--unset-all", key, pattern])
+        return (
+            f"Remove it with: {command}, adding --global, --system or "
+            "--file <path> when the repository's config does not set it, or "
+            "dropping the -c that gives it."
+        )
+
+    @staticmethod
+    def _origin_base():
+        # git runs from the top level, or from the git dir when there is no
+        # work tree, and prints a relative origin against that directory.
+        for option in ("--show-toplevel", "--absolute-git-dir"):
+            try:
+                output = capture_command(
+                    ["git", "rev-parse", option], show_error=False
+                )
+            except Exception:
+                continue
+            base = output.decode().strip()
+            if base:
+                return base
+        return os.getcwd()
+
+    @staticmethod
+    def _name_is_taken(name, parser_manager):
+        # Whether an alias parser named name would clash with one already
+        # registered, or with one config's modify_arguments adds.
+        keys = (name, "add-" + name, "rm-" + name)
+        if any(parser_manager.find_parser(key) is not None for key in keys):
+            return True
+        # Config's modify_arguments adds a <command>-config parser under
+        # <command>-command for a class that command manages. This assumes
+        # any such subparser may get one.
+        suffix = "-config"
+        subparsers = [name + "-command"] + [
+            key[: -len(suffix)] + "-command"
+            for key in keys
+            if key.endswith(suffix)
+        ]
+        if any(
+            parser_manager.find_subparser(key) is not None
+            for key in subparsers
+        ):
+            return True
+        # argparse rejects a second command with the same name or alias, and
+        # before 3.11 lets it shadow the first.
+        for key in ("__main__", "add", "rm"):
+            parser = parser_manager.find_parser(key)
+            if parser is not None and any(
+                name == command.name or name in command.aliases
+                for command in parser.command_arguments
+            ):
+                return True
+        return False
 
     def get_class_for(self, alias):
         return self.classes[alias]
