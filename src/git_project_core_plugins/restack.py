@@ -28,8 +28,9 @@ Summary:
 
 git-project restack [--target <ref>] [--onto <ref>] [--upstream <commit>]
                     [--exec <cmd>] [--drop <branch>]...
-                    [--not-rewritten <branch>]... [--tree] [--autosquash]
-                    [--interactive] [--dry-run] [--no-hook] [<branch>]
+                    [--not-rewritten <branch>]... [--tree]
+                    [--autosquash | --no-autosquash] [--interactive]
+                    [--dry-run] [--no-hook] [<branch>]
 git-project restack --continue [--no-hook]
 git-project restack --skip [--no-hook]
 git-project restack --abort
@@ -667,7 +668,8 @@ class _Restack:
             ("--drop", a.drop),
             ("--not-rewritten", a.not_rewritten),
             ("--tree", a.tree),
-            ("--autosquash", a.autosquash),
+            ("--autosquash", a.autosquash is True),
+            ("--no-autosquash", a.autosquash is False),
             ("--interactive", a.interactive),
             ("--dry-run", a.dry_run),
             ("<branch>", a.branch),
@@ -740,13 +742,38 @@ class _Restack:
                     ]
                 )
 
+    def read_autosquash(self, problems):
+        key = f"{self.ns}.restack.autosquash"
+        proc = _git(
+            self.cwd, "config", "--type=bool", "--get", key, check=False
+        )
+        if proc.returncode == 1:
+            return False
+        if proc.returncode != 0:
+            problems.append(
+                f"cannot read {key}: {proc.stderr.strip()}. Set it to true "
+                f"or false, or run git config --unset {key}"
+            )
+            return False
+        return proc.stdout.strip() == "true"
+
     # A fresh run
 
     def fresh(self, check):
         a = self.clargs
         problems = []
+        from_config = a.autosquash is None
+        if from_config:
+            a.autosquash = self.read_autosquash(problems)
         if a.autosquash and _git_version(self.cwd) < _AUTOSQUASH_GIT:
-            problems.append("--autosquash needs git 2.44 or later")
+            if from_config:
+                key = f"{self.ns}.restack.autosquash"
+                problems.append(
+                    f"{key} needs git 2.44 or later. Pass --no-autosquash, "
+                    f"or run git config --unset {key}"
+                )
+            else:
+                problems.append("--autosquash needs git 2.44 or later")
         if os.path.lexists(self.state_path):
             problems.append(
                 f"a restack is in progress, see {self.state_path}. Run "
@@ -2493,7 +2520,8 @@ class RestackPlugin(Plugin):
       git <project> restack [--target <ref>] [--onto <ref>]
                             [--upstream <commit>] [--exec <cmd>]
                             [--drop <branch>]... [--not-rewritten <branch>]...
-                            [--tree] [--autosquash] [--interactive]
+                            [--tree] [--autosquash | --no-autosquash]
+                            [--interactive] [--dry-run] [--no-hook] [<branch>]
                             [--dry-run] [--no-hook] [<branch>]
       git <project> restack --continue [--no-hook]
       git <project> restack --skip [--no-hook]
@@ -2546,7 +2574,10 @@ class RestackPlugin(Plugin):
     parent of a dropped branch must be dropped too. ``--exec <cmd>`` runs
     a command after each rebased commit, as ``git rebase --exec`` does.
     ``--autosquash`` folds ``fixup!``, ``squash!`` and ``amend!`` commits
-    and refuses one whose target is on another branch. ``--check`` runs the checks alone, and
+    and refuses one whose target is on another branch. The config
+    boolean ``<project>.restack.autosquash`` gives the default, and
+    ``--no-autosquash`` overrides it. git's own ``rebase.autoSquash`` has
+    no effect. ``--check`` runs the checks alone, and
     ``--dry-run`` also prints each ``git rebase``. Neither writes
     anything.
 
@@ -2661,10 +2692,22 @@ class RestackPlugin(Plugin):
             action="store_true",
             help="Restack every branch that shares commits with the stack",
         )
+        # None leaves the choice to <project>.restack.autosquash.
         parser.add_argument(
             "--autosquash",
             action="store_true",
+            default=None,
             help="Fold fixup!, squash! and amend! commits while rebasing",
+        )
+        parser.add_argument(
+            "--no-autosquash",
+            dest="autosquash",
+            action="store_false",
+            default=None,
+            help=(
+                "Do not fold fixup!, squash! and amend! commits, whatever "
+                "<project>.restack.autosquash says"
+            ),
         )
         parser.add_argument(
             "-i",

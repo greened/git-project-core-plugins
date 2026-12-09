@@ -2008,6 +2008,21 @@ def test_multirepo_restack_refusals(mr, args, message):
     assert not _on_master(members["alpha"])
 
 
+def test_multirepo_restack_passes_no_autosquash(mr):
+    member = _restack_set(mr, "alpha")["alpha"]
+    store = str(member.store)
+    (member.top / "top.txt").write_text("top\nfix\n")
+    _git("-C", str(member.top), "commit", "-qam", "fixup! top of alpha")
+    _git("--git-dir", store, "config", "project.restack.autosquash", "true")
+
+    result = mr.run("multirepo", "tools", "restack", "--no-autosquash", "top")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _on_master(member)
+    log = _git("--git-dir", store, "log", "--format=%s", "origin/master..top")
+    assert log.split("\n")[0] == "fixup! top of alpha"
+
+
 def test_multirepo_restack_dry_run(mr):
     members = _restack_set(mr, "alpha", "beta")
     before = {

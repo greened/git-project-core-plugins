@@ -1368,7 +1368,7 @@ class MultirepoPlugin(Plugin):
     status is the worst member's, and a member killed by a signal counts
     as the worst and gives 4. To resume, run ``restack --continue`` in the
     member that stopped, then the same multirepo command again, which
-    leaves the finished members alone. With ``--exec`` or ``--autosquash``
+    leaves the finished members alone. With ``--exec`` or autosquash on
     it rebases them again and runs the command again. ``--dry-run`` skips
     the ``--check`` run, since each member checks itself and nothing is
     written. ``--onto`` must name a ref in each member, and is refused

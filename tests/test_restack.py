@@ -500,6 +500,50 @@ def test_repo_config_does_not_change_the_result(repo):
     ]
 
 
+def test_autosquash_config_folds_by_default(repo):
+    paths = _linear(repo)
+    repo.commit("c.txt", "c.txt\nfix\n", "fixup! C: c.txt", cwd=paths.C)
+    repo.git("config", "project.restack.autosquash", "true")
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("C") == ["C: c.txt", "B: b.txt", "A: a.txt"]
+    assert "2->1 folded" in result.stdout
+
+
+def test_no_autosquash_overrides_the_config(repo):
+    paths = _linear(repo)
+    repo.commit("c.txt", "c.txt\nfix\n", "fixup! C: c.txt", cwd=paths.C)
+    repo.git("config", "project.restack.autosquash", "true")
+
+    result = repo.run("--no-autosquash", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("C") == [
+        "fixup! C: c.txt",
+        "C: c.txt",
+        "B: b.txt",
+        "A: a.txt",
+    ]
+
+
+def test_autosquash_config_false_keeps_fixups(repo):
+    paths = _linear(repo)
+    repo.commit("c.txt", "c.txt\nfix\n", "fixup! C: c.txt", cwd=paths.C)
+    repo.git("config", "project.restack.autosquash", "false")
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("C")[0] == "fixup! C: c.txt"
+
+    result = repo.run("--autosquash", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("C") == ["C: c.txt", "B: b.txt", "A: a.txt"]
+
+
 # Passengers
 
 
@@ -2207,6 +2251,10 @@ def _state(repo, paths):
     repo.state_file.write_text("{}")
 
 
+def _bad_autosquash(repo, paths):
+    repo.git("config", "project.restack.autosquash", "maybe")
+
+
 @pytest.mark.parametrize(
     ("make", "args", "message"),
     [
@@ -2220,6 +2268,15 @@ def _state(repo, paths):
         (None, ("--not-rewritten", "nosuch"), "is not a local branch"),
         (None, ("--drop", "C"), "--drop cannot name the top"),
         (None, ("--continue", "--tree"), "--continue takes no --tree"),
+        *(
+            (
+                None,
+                (mode, "--no-autosquash"),
+                f"{mode} takes no --no-autosquash",
+            )
+            for mode in ("--continue", "--skip", "--abort")
+        ),
+        (_bad_autosquash, (), "cannot read project.restack.autosquash"),
         (None, ("--abort", "--check"), "cannot be combined"),
         (None, ("--target", "nosuch"), "--target nosuch is not a commit"),
     ],
@@ -2235,6 +2292,48 @@ def test_refusals_change_nothing(repo, make, args, message):
     assert result.returncode == 2, _output(result)
     assert message in result.stderr
     assert repo.refs() == refs
+
+
+def test_bad_autosquash_config_is_refused_with_the_others(repo):
+    paths = _linear(repo)
+    _state(repo, paths)
+    _bad_autosquash(repo, paths)
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "cannot read project.restack.autosquash" in result.stderr
+    assert "git config --unset project.restack.autosquash" in result.stderr
+    assert "a restack is in progress" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("config", "kwargs", "message"),
+    [
+        (
+            "true",
+            {"autosquash": None},
+            (
+                "project.restack.autosquash needs git 2.44 or later. Pass "
+                "--no-autosquash, or run git config --unset "
+                "project.restack.autosquash"
+            ),
+        ),
+        (None, {"autosquash": True}, "--autosquash needs git 2.44 or later"),
+    ],
+)
+def test_autosquash_on_old_git_is_refused(
+    repo, monkeypatch, capsys, config, kwargs, message
+):
+    paths = _linear(repo)
+    if config is not None:
+        repo.git("config", "project.restack.autosquash", config)
+    monkeypatch.setattr(restack, "_git_version", lambda cwd: (2, 43))
+
+    rc = _in_process(monkeypatch, paths.C, **kwargs)
+
+    assert rc == 2
+    assert message in capsys.readouterr().err
 
 
 def test_held_lock_refuses(repo):
