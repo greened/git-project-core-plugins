@@ -49,3 +49,6 @@ __pycache__/
 
 # Sphinx build output.
 /docs/_build/
+
+# Lock file that uv run writes.
+/uv.lock
