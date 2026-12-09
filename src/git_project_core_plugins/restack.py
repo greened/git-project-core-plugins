@@ -74,6 +74,9 @@ _SESSION = re.compile(r"(\d{8}T\d{6}Z)-(\d+)")
 _SESSION_TIME = "%Y%m%dT%H%M%SZ"
 _SQUASH = re.compile(r"(?:fixup|squash|amend)! ")
 
+# The reflog message git's sequencer writes for each ref --update-refs moves.
+_UPDATE_REFS = "rewritten during rebase"
+
 # The user's config must not change what "same patch" means, so these set
 # the prefixes, renames, colour and external drivers.
 _DIFF = [
@@ -176,6 +179,35 @@ def _revs(cwd, tips, exclude):
     return set(_out(cwd, "rev-list", *tips, "--not", *exclude, "--").split())
 
 
+def _update_refs_tip(cwd, ref, before):
+    """Return the tip of ref when its newest reflog entry is git rebase
+    --update-refs moving it from before to that tip, or None.
+
+    """
+    proc = _git(
+        cwd,
+        "log",
+        "--walk-reflogs",
+        "--no-show-signature",
+        "-n",
+        "1",
+        "--format=%H %gs",
+        ref,
+        "--",
+        check=False,
+    )
+    new, _, message = proc.stdout.rstrip("\n").partition(" ")
+    if proc.returncode != 0 or message != _UPDATE_REFS:
+        return None
+    if new != _rev(cwd, ref):
+        return None
+    # ref@{1} is the previous entry's new oid, or this entry's old oid when
+    # it is the only one. A gap in the reflog makes it differ, which refuses.
+    if _rev(cwd, f"{ref}@{{1}}") != before:
+        return None
+    return new
+
+
 def _symbolic_head(cwd):
     proc = _git(cwd, "symbolic-ref", "-q", "HEAD", check=False)
     return proc.stdout.strip() if proc.returncode == 0 else None
@@ -208,6 +240,32 @@ def _read(path):
             return f.read().strip()
     except OSError:
         return None
+
+
+def _reflog_head(cwd, worktree):
+    """Return the newest commit worktree's HEAD reflog moved HEAD to that
+    still exists, or None when the reflog is missing, unreadable or names
+    no such commit.
+
+    """
+    # git refuses to read the reflog of a HEAD whose branch is gone, so
+    # this reads the file. A reftable repository has none and gets None.
+    try:
+        path = _git_paths(worktree, ["logs/HEAD"])["logs/HEAD"]
+    except _StopError:
+        return None
+    text = _read(path)
+    if not text:
+        return None
+    # Deleting the branch from inside the worktree logs a null oid, so the
+    # newest entry may name no commit.
+    for line in reversed(text.split("\n")):
+        fields = line.split(" ", 2)
+        if len(fields) < 3 or not _OID.fullmatch(fields[1]):
+            continue
+        if _rev(cwd, fields[1]) == fields[1]:
+            return fields[1]
+    return None
 
 
 def _operation(worktree, ref):
@@ -448,11 +506,13 @@ class _Restack:
         if left:
             print(
                 "restack has no record of writing these tips, or the branch "
-                "is checked out or named by an operation in progress, so no "
-                "command below moves them. Check each one before you restore "
-                "it to its snapshot:\n"
+                "is deleted, checked out or named by an operation in "
+                "progress, so no command below moves them. Check each one "
+                "before you restore it to its snapshot:\n"
                 + "\n".join(
-                    f"    {_short(ref)} at {tip}, snapshot {snapshot}"
+                    f"    {_short(ref)} "
+                    f"{'deleted' if tip is None else f'at {tip}'}, "
+                    f"snapshot {snapshot}"
                     for ref, tip, snapshot in left
                 ),
                 file=sys.stderr,
@@ -468,13 +528,14 @@ class _Restack:
     def restore_lines(self):
         """Return a ``git update-ref`` back to its snapshot for each stack
         branch at the new tip restack recorded for it, and the ref, tip and
-        snapshot of each other branch that moved, or nothing when the
-        state cannot be read. A stop with 4 may come from a state that
-        fails validation, so this checks each field it reads, and names
-        the recovery refs itself. A branch with no recorded tip may hold
-        the user's commits, and update-ref does no checkout check, so a
-        held branch or one an operation names gets no line either. A
-        passenger of a mover that did not rebase has no recorded tip.
+        snapshot of each other branch that moved, with tip None for a
+        deleted one. Return nothing when the state cannot be read. A stop
+        with 4 may come from a state that fails validation, so this checks
+        each field it reads, and names the recovery refs itself. A branch
+        with no recorded tip may hold the user's commits, and update-ref
+        does no checkout check, so a held branch or one an operation names
+        gets no line either. A passenger of a mover that did not rebase has
+        no recorded tip.
 
         """
         try:
@@ -500,7 +561,10 @@ class _Restack:
                     self.cwd, self.recovery_ref(session, "snapshot", ref)
                 )
                 tip = _rev(self.cwd, ref)
-                if snapshot is None or tip in (None, snapshot):
+                if snapshot is None or tip == snapshot:
+                    continue
+                if tip is None:
+                    left.append((ref, tip, snapshot))
                     continue
                 if b["kind"] == _MOVER:
                     recorded = b.get("new_tip")
@@ -1122,6 +1186,7 @@ class _Restack:
                     self.rebase(state, m, self.rebase_args(state, m, np, up))
                 elif op == "none" and tip == "moved":
                     print(f"{_short(m['ref'])}: the rebase finished")
+                    self.check_carried(state, m)
                     self.record_move(state, m)
                 else:
                     raise self.row_stop(m, op, tip)
@@ -1209,6 +1274,135 @@ class _Restack:
                 f"{snapshot[p]}. {again}.",
             )
         return _rev(self.cwd, m["ref"])
+
+    def carried_tips(self, state, m):
+        """Return the tip of each passenger of m that restack can show m's
+        rebase wrote: a tip already recorded that the branch is still at,
+        or one its reflog proves.
+
+        """
+        by_ref = {b["ref"]: b for b in state["branches"]}
+        tips = {}
+        for p in m["carries"]:
+            tip = _rev(self.cwd, p)
+            if tip is None or tip != m["carried_tips"].get(p):
+                tip = _update_refs_tip(self.cwd, p, by_ref[p]["tip"])
+            if tip is not None:
+                tips[p] = tip
+        return tips
+
+    def check_carried(self, state, m):
+        """Stop when a passenger of m, whose rebase finished without
+        restack, is at neither its snapshot nor a tip restack can show the
+        rebase wrote. Recording it would let --abort discard a move made
+        by hand.
+
+        """
+        snapshot = {b["ref"]: b["tip"] for b in state["branches"]}
+        tips = self.carried_tips(state, m)
+        records = _worktrees(self.cwd)
+        held = {r["branch"]: r["worktree"] for r in records if "branch" in r}
+        named = _named_by_operations(records)
+        then = f"run `{self.prog} restack --abort`"
+        problems = []
+        for p in m["carries"]:
+            tip = _rev(self.cwd, p)
+            # A deleted passenger with no proven tip matches tips.get(p).
+            if tip is None or tip not in (snapshot[p], tips.get(p)):
+                problems.append(
+                    self.unrecorded(p, tip, snapshot[p], held, named, then)
+                )
+        if problems:
+            raise _StopError(
+                EXIT_FAILED,
+                "\n  ".join(
+                    [
+                        f"cannot record the rebase of {_short(m['ref'])}:",
+                        *problems,
+                    ]
+                ),
+            )
+
+    def unrecorded(self, ref, tip, snapshot, held, named, then):
+        """Return the refusal for a branch at a tip restack has no record
+        of writing, or deleted, with the commands that let --abort finish
+        where any are safe. then names the command to run next.
+
+        """
+        name = _short(ref)
+        if tip is None:
+            problem = f"{name}: deleted since the snapshot."
+        else:
+            problem = (
+                f"{name}: at {tip}, which restack has no record of writing, "
+                f"so --abort cannot restore it."
+            )
+        if ref in named:
+            # Moving a branch an operation names would break that operation.
+            return (
+                f"{problem} An operation in progress names {name}, so no "
+                f"command here moves it. Finish or abort that operation, "
+                f"then {then}."
+            )
+        if tip is None and ref in held and os.path.isdir(held[ref]):
+            # update-ref would leave that worktree's index and files at
+            # whatever it had checked out, not at the snapshot, so recreate
+            # it where its HEAD reflog points.
+            problem = (
+                f"{name}: deleted since the snapshot, and {held[ref]} has "
+                f"it checked out."
+            )
+            commit = _reflog_head(self.cwd, held[ref])
+            if commit is None:
+                return (
+                    f"{problem} Its HEAD reflog does not say which commit "
+                    f"it was on. Recreate {name} at that commit, then "
+                    f"{then}."
+                )
+            return (
+                f"{problem} Recreate it at {commit}, the commit that "
+                f"worktree's HEAD reflog last recorded, then {then}:\n"
+                f"      git update-ref {shlex.quote(ref)} {commit} ''"
+            )
+        if tip is None:
+            return (
+                f"{problem} To let --abort finish, recreate it at its "
+                f"snapshot {snapshot}, then {then}:\n"
+                f"      git update-ref {shlex.quote(ref)} {snapshot} ''"
+            )
+        aref = self.recovery_ref(self.session, "aborted", ref)
+        existing = _rev(self.cwd, aref)
+        if existing is None:
+            anchors = [f"git update-ref {shlex.quote(aref)} {tip} ''"]
+        elif existing == tip:
+            # Fails if the anchor moves before the user runs the commands.
+            anchors = [f"git update-ref {shlex.quote(aref)} {tip} {tip}"]
+        elif _is_ancestor(self.cwd, existing, tip):
+            anchors = [f"git update-ref {shlex.quote(aref)} {tip} {existing}"]
+        else:
+            return (
+                f"{problem} {aref} is at {existing}, not {tip}. Check what "
+                f"it holds, then delete it and {then}:\n"
+                f"      git update-ref -d {shlex.quote(aref)} {existing}"
+            )
+        wt = held.get(ref)
+        if wt is None:
+            back = f"git update-ref {shlex.quote(ref)} {snapshot} {tip}"
+            keep = f"git update-ref {shlex.quote(ref)} {tip} {snapshot}"
+            guard = ""
+        else:
+            back = f"git -C {shlex.quote(wt)} reset --keep {snapshot}"
+            keep = f"git -C {shlex.quote(wt)} reset --keep {tip}"
+            # Unlike update-ref, reset --keep takes no expected old value.
+            guard = f". Run these with nothing else changing {name}"
+        return (
+            f"{problem} Check what {name} holds. To let --abort finish, "
+            f"keep {tip} under {aref} and put {name} back at its snapshot "
+            f"{snapshot}, then {then}{guard}:\n"
+            + "".join(f"      {c}\n" for c in [*anchors, back])
+            + f"  To keep {tip} on {name}, run this after the --abort:\n"
+            f"      {keep}"
+        )
 
     def report_stop(self, m):
         """Print what the resolver needs: the commit and both sides."""
@@ -1439,9 +1633,10 @@ class _Restack:
             op = _operation(m["worktree"], m["ref"])
             if op == "none" and self.tip_class(m, m["new_parent"]) == "moved":
                 m["new_tip"] = _rev(self.cwd, m["ref"])
-                m["carried_tips"] = {
-                    p: _rev(self.cwd, p) for p in m["carries"]
-                }
+                # Nothing recorded the end of the rebase, so only git's
+                # reflog can show that it moved a passenger. A passenger
+                # moved since stays unrecorded, and the check refuses it.
+                m["carried_tips"] = self.carried_tips(state, m)
                 changed = True
         if changed:
             self.save(state)
@@ -1501,6 +1696,14 @@ class _Restack:
                 ):
                     resets.append((b, wt, tip))
                     continue
+                if tip is None:
+                    again = f"run `{self.prog} restack --abort` again"
+                    problems.append(
+                        self.unrecorded(
+                            b["ref"], tip, b["tip"], held, named, again
+                        )
+                    )
+                    continue
                 problems.append(
                     f"{name}: at {tip}, operation {op}, which --abort "
                     f"cannot restore"
@@ -1521,6 +1724,29 @@ class _Restack:
                 elif b["ref"] not in named:
                     updates.append((b, tip))
                     continue
+            mover = _short(b["mover"])
+            if (
+                recorded is None
+                and tip is not None
+                and _rev(self.cwd, b["mover"]) is None
+            ):
+                # The reconcile proves a passenger from its mover's
+                # rebase, which it cannot read while the mover is gone.
+                problems.append(
+                    f"{name}: at {tip}. restack can check this tip only "
+                    f"once {mover} exists. Restore {mover} as its own line "
+                    f"says, then "
+                    f"run `{self.prog} restack --abort` again."
+                )
+                continue
+            if tip is None or recorded is None:
+                again = f"run `{self.prog} restack --abort` again"
+                problems.append(
+                    self.unrecorded(
+                        b["ref"], tip, b["tip"], held, named, again
+                    )
+                )
+                continue
             problems.append(
                 f"{name}: at {tip}, not at its recorded new tip "
                 f"{recorded}, or in use in a worktree"
@@ -1546,7 +1772,8 @@ class _Restack:
                         EXIT_FAILED,
                         f"{aref} is at {existing}, not {tip}. Check what it "
                         f"holds, then delete it with:\n"
-                        f"    git update-ref -d {aref} {existing}",
+                        f"    git update-ref -d {shlex.quote(aref)} "
+                        f"{existing}",
                     )
                 lines.append(f"update {aref} {tip} {existing}")
             rows.append({"branch": b["ref"], "tip": tip, "aborted": aref})

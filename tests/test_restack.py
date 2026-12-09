@@ -811,6 +811,510 @@ def test_abort_keeps_commits_made_after_the_rebase(repo):
     assert aborted in result.stdout
 
 
+def _passenger_finished_by_hand(repo):
+    """main <- P <- B, with P in no worktree, then main moves so that B
+    conflicts. The restack stops in B, and the rebase is finished by hand,
+    which moves P through --update-refs.
+
+    """
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("B", "P", [("main.txt", "B\n")])
+    repo.advance_main("main.txt", "main\nmore\n")
+    old = {name: repo.tip(name) for name in "PB"}
+    assert repo.run(cwd=path).returncode == 3
+    _resolve(repo, path, "main.txt", "B\n")
+    repo.git("rebase", "--continue", cwd=path)
+    assert repo.tip("P") != old["P"]
+    return path, old
+
+
+def test_abort_restores_a_passenger_after_a_rebase_finished_by_hand(repo):
+    path, old = _passenger_finished_by_hand(repo)
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+
+
+def test_continue_records_a_passenger_a_rebase_finished_by_hand_moved(repo):
+    path, _old = _passenger_finished_by_hand(repo)
+    new = repo.tip("P")
+
+    result = repo.run("--continue", cwd=path)
+
+    # The conflict resolution changed B's patch, so B is DIFFERS.
+    assert result.returncode == 1, _output(result)
+    assert repo.tip("P") == new
+    (history,) = repo.history()
+    (b,) = [b for b in history["branches"] if b["ref"] == "refs/heads/B"]
+    assert b["carried_tips"] == {"refs/heads/P": new}
+
+
+def test_abort_after_a_rebase_finished_by_hand_with_one_reflog_entry(repo):
+    path, old = _passenger_finished_by_hand(repo)
+    repo.git("reflog", "delete", "refs/heads/P@{2}")
+    repo.git("reflog", "delete", "refs/heads/P@{1}")
+    assert len(repo.out("reflog", "show", "refs/heads/P").split("\n")) == 1
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+
+
+def test_abort_again_after_a_rebase_finished_by_hand(repo):
+    path, old = _passenger_finished_by_hand(repo)
+    new = repo.tip("P")
+    repo.git("checkout", "-q", "--detach", cwd=path)
+    assert repo.run("--abort", cwd=path).returncode == 4
+    (b,) = [b for b in repo.state()["branches"] if b["ref"] == "refs/heads/B"]
+    assert b["carried_tips"] == {"refs/heads/P": new}
+    repo.git("update-ref", "refs/heads/P", "main")
+    repo.git("update-ref", "refs/heads/P", new)
+    repo.git("checkout", "-q", "B", cwd=path)
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+
+
+def _move_passenger(repo, change):
+    if change == "moved":
+        mine = repo.out("commit-tree", "P^{tree}", "-p", "P", "-m", "mine")
+        repo.git("update-ref", "refs/heads/P", mine)
+    elif change == "moved back":
+        mine = repo.tip("main")
+        repo.git("update-ref", "refs/heads/P", mine)
+    elif change == "deleted":
+        mine = None
+        repo.git("update-ref", "-d", "refs/heads/P")
+    else:
+        mine = repo.tip("P")
+        repo.git("reflog", "expire", "--expire=now", "refs/heads/P")
+        assert repo.out("reflog", "show", "refs/heads/P") == ""
+    return mine
+
+
+def _put_back(repo, result, mine, snapshot):
+    """Run the commands the refusal prints to put P back at its snapshot,
+    and return the one that puts it back at mine after the --abort.
+
+    """
+    aborted = f"refs/project-restack/{repo.state()['session']}/aborted/P"
+    anchor = f"git update-ref {aborted} {mine} ''"
+    back = f"git update-ref refs/heads/P {snapshot} {mine}"
+    keep = f"git update-ref refs/heads/P {mine} {snapshot}"
+    assert f"P: at {mine}, which restack has no record of writing" in (
+        result.stderr
+    )
+    assert f"    {anchor}\n      {back}\n" in result.stderr
+    assert f"    {keep}\n" in result.stderr
+    _run_way_out(repo, [anchor, back])
+    assert repo.out("rev-parse", aborted) == mine
+    return keep
+
+
+@pytest.mark.parametrize("change", ["moved", "no reflog"])
+def test_abort_after_a_rebase_finished_by_hand_leaves_a_moved_passenger(
+    repo, change
+):
+    path, old = _passenger_finished_by_hand(repo)
+    mine = _move_passenger(repo, change)
+    refs = repo.refs()
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert repo.refs() == refs
+    assert _left(result)["P"] == (mine, old["P"])
+    assert not [c for c in _way_out(result) if "refs/heads/P" in c]
+
+    keep = _put_back(repo, result, mine, old["P"])
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+    _run_way_out(repo, [keep])
+    assert repo.tip("P") == mine
+
+
+@pytest.mark.parametrize("existing", ["same", "ancestor"])
+def test_abort_after_a_rebase_finished_by_hand_with_the_anchor_there(
+    repo, existing
+):
+    path, old = _passenger_finished_by_hand(repo)
+    aborted = f"refs/project-restack/{repo.state()['session']}/aborted/P"
+    rebased = repo.tip("P")
+    mine = _move_passenger(repo, "moved")
+    there = mine if existing == "same" else rebased
+    repo.git("update-ref", aborted, there)
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    back = f"git update-ref refs/heads/P {old['P']} {mine}"
+    old_value = mine if existing == "same" else rebased
+    commands = [f"git update-ref {aborted} {mine} {old_value}", back]
+    printed = "".join(f"      {c}\n" for c in commands)
+    assert f"restack --abort` again:\n{printed}  To keep" in result.stderr
+    _run_way_out(repo, commands)
+    assert repo.out("rev-parse", aborted) == mine
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+
+
+def test_abort_after_a_rebase_finished_by_hand_with_another_anchor(repo):
+    path, old = _passenger_finished_by_hand(repo)
+    aborted = f"refs/project-restack/{repo.state()['session']}/aborted/P"
+    mine = _move_passenger(repo, "moved")
+    repo.git("update-ref", aborted, old["P"])
+    refs = repo.refs()
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert repo.refs() == refs
+    assert f"{aborted} is at {old['P']}, not {mine}." in result.stderr
+    delete = f"git update-ref -d {aborted} {old['P']}"
+    assert f"      {delete}\n" in result.stderr
+    assert "refs/heads/P" not in result.stderr
+    _run_way_out(repo, [delete])
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    keep = _put_back(repo, result, mine, old["P"])
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+    _run_way_out(repo, [keep])
+    assert repo.tip("P") == mine
+
+
+def test_abort_after_a_rebase_finished_by_hand_with_a_deleted_passenger(
+    repo,
+):
+    path, old = _passenger_finished_by_hand(repo)
+    repo.git("update-ref", "-d", "refs/heads/P")
+    refs = repo.refs()
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert repo.refs() == refs
+    assert "None" not in _output(result)
+    recreate = f"git update-ref refs/heads/P {old['P']} ''"
+    assert (
+        f"P: deleted since the snapshot. To let --abort finish, recreate it "
+        f"at its snapshot {old['P']}, then run `"
+    ) in result.stderr
+    assert f"restack --abort` again:\n      {recreate}" in result.stderr
+    assert "reset --keep" not in result.stderr
+    assert "aborted/P" not in result.stderr
+    _run_way_out(repo, [recreate])
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+
+
+def test_abort_after_a_failed_reset_of_a_checked_out_passenger(repo):
+    path, old = _passenger_finished_by_hand(repo)
+    aborted = f"refs/project-restack/{repo.state()['session']}/aborted/P"
+    wt = repo.worktree("P")
+    mine = repo.commit("mine.txt", "mine\n", "mine", cwd=wt)
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    anchor = f"git update-ref {aborted} {mine} ''"
+    back = f"git -C {shlex.quote(str(wt))} reset --keep {old['P']}"
+    keep = f"git -C {shlex.quote(str(wt))} reset --keep {mine}"
+    guard = "Run these with nothing else changing P:\n"
+    assert f"{guard}      {anchor}\n      {back}\n" in result.stderr
+    assert f"    {keep}\n" in result.stderr
+
+    # A local change to a file the reset would rewrite makes it fail.
+    (wt / "main.txt").write_text("local\n")
+    _run_way_out(repo, [anchor])
+    proc = subprocess.run(
+        shlex.split(back), cwd=repo.path, capture_output=True, check=False
+    )
+    assert proc.returncode != 0
+    assert repo.tip("P") == mine
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    verify = f"git update-ref {aborted} {mine} {mine}"
+    printed = f"{guard}      {verify}\n      {back}\n  To keep"
+    assert f"again. {printed}" in result.stderr
+    repo.git("checkout", "--", "main.txt", cwd=wt)
+    _run_way_out(repo, [verify, back])
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+    assert repo.out("rev-parse", aborted) == mine
+    _run_way_out(repo, [keep])
+    assert repo.tip("P") == mine
+
+
+@pytest.mark.parametrize(
+    "change", ["moved", "moved back", "no reflog", "deleted"]
+)
+def test_continue_after_a_rebase_finished_by_hand_stops_on_a_moved_passenger(
+    repo, change
+):
+    path, old = _passenger_finished_by_hand(repo)
+    mine = _move_passenger(repo, change)
+    refs = repo.refs()
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert "cannot record the rebase of B:" in result.stderr
+    assert "restack --abort` again" not in result.stderr
+    assert repo.refs() == refs
+    (b,) = [b for b in repo.state()["branches"] if b["ref"] == "refs/heads/B"]
+    assert b["status"] == "rebasing"
+
+    if change == "deleted":
+        assert "None" not in _output(result)
+        recreate = f"git update-ref refs/heads/P {old['P']} ''"
+        assert (
+            f"P: deleted since the snapshot. To let --abort finish, recreate "
+            f"it at its snapshot {old['P']}, then run `"
+        ) in result.stderr
+        assert f"restack --abort`:\n      {recreate}" in result.stderr
+        _run_way_out(repo, [recreate])
+    else:
+        _put_back(repo, result, mine, old["P"])
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+
+
+@pytest.mark.parametrize("command", ["--abort", "--continue"])
+def test_moved_passenger_an_operation_names_gets_no_command(repo, command):
+    path, _old = _passenger_finished_by_hand(repo)
+    mine = _move_passenger(repo, "moved")
+    wt = repo.worktree("P")
+    proc = repo.git(
+        "rebase",
+        "--force-rebase",
+        "--exec",
+        "false",
+        "HEAD~1",
+        cwd=wt,
+        check=False,
+    )
+    assert proc.returncode != 0
+    refs = repo.refs()
+
+    result = repo.run(command, cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert repo.refs() == refs
+    assert f"P: at {mine}, which restack has no record of writing" in (
+        result.stderr
+    )
+    assert "An operation in progress names P" in result.stderr
+    assert "refs/heads/P" not in result.stderr
+    assert "reset --keep" not in result.stderr
+
+
+@pytest.mark.parametrize("inside", [False, True])
+@pytest.mark.parametrize("command", ["--abort", "--continue"])
+def test_deleted_passenger_a_worktree_holds_is_recreated_where_it_was(
+    repo, command, inside
+):
+    path, old = _passenger_finished_by_hand(repo)
+    wt = repo.worktree("P")
+    there = repo.tip("P")
+    # From inside the worktree, git also logs the deletion to its HEAD.
+    repo.git("update-ref", "-d", "refs/heads/P", cwd=wt if inside else None)
+    refs = repo.refs()
+
+    result = repo.run(command, cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert repo.refs() == refs
+    recreate = f"git update-ref refs/heads/P {there} ''"
+    assert (
+        f"P: deleted since the snapshot, and {wt} has it checked out. "
+        f"Recreate it at {there}, the commit that worktree's HEAD reflog "
+        f"last recorded, then run `"
+    ) in result.stderr
+    assert f":\n      {recreate}\n" in result.stderr
+    assert "None" not in _output(result)
+    assert "reset --keep" not in result.stderr
+    _run_way_out(repo, [recreate])
+    assert repo.out("status", "--porcelain", cwd=wt) == ""
+    assert repo.tip("P") == there
+    assert repo.out("symbolic-ref", "HEAD", cwd=wt) == "refs/heads/P"
+
+    # restack has no record of writing the recreated ref, so the next
+    # --abort asks to put it back through the worktree.
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    aborted = f"refs/project-restack/{repo.state()['session']}/aborted/P"
+    anchor = f"git update-ref {aborted} {there} ''"
+    back = f"git -C {shlex.quote(str(wt))} reset --keep {old['P']}"
+    assert f"      {anchor}\n      {back}\n" in result.stderr
+    _run_way_out(repo, [anchor, back])
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+    assert repo.out("status", "--porcelain", cwd=wt) == ""
+
+
+@pytest.mark.parametrize("command", ["--abort", "--continue"])
+def test_deleted_passenger_a_worktree_holds_with_no_reflog_gets_no_command(
+    repo, command
+):
+    path, _old = _passenger_finished_by_hand(repo)
+    wt = repo.worktree("P")
+    repo.git("update-ref", "-d", "refs/heads/P")
+    reflog = repo.out(
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "logs/HEAD",
+        cwd=wt,
+    )
+    Path(reflog).unlink()
+    refs = repo.refs()
+
+    result = repo.run(command, cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert repo.refs() == refs
+    assert (
+        f"P: deleted since the snapshot, and {wt} has it checked out. Its "
+        f"HEAD reflog does not say which commit it was on. Recreate P at "
+        f"that commit, then run `"
+    ) in result.stderr
+    assert "None" not in _output(result)
+    assert "update-ref" not in result.stderr
+    assert "reset --keep" not in result.stderr
+
+
+@pytest.mark.parametrize("command", ["--abort", "--continue"])
+def test_deleted_passenger_in_a_removed_worktree_is_recreated_at_snapshot(
+    repo, command
+):
+    path, old = _passenger_finished_by_hand(repo)
+    wt = repo.worktree("P")
+    repo.git("update-ref", "-d", "refs/heads/P")
+    shutil.rmtree(wt)
+    refs = repo.refs()
+
+    result = repo.run(command, cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert repo.refs() == refs
+    recreate = f"git update-ref refs/heads/P {old['P']} ''"
+    assert (
+        f"P: deleted since the snapshot. To let --abort finish, recreate it "
+        f"at its snapshot {old['P']}, then run `"
+    ) in result.stderr
+    assert f":\n      {recreate}" in result.stderr
+    _run_way_out(repo, [recreate])
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+
+
+def test_abort_after_a_mover_is_deleted(repo):
+    path, old = _passenger_finished_by_hand(repo)
+    there = repo.tip("B")
+    repo.git("update-ref", "-d", "refs/heads/B")
+    refs = repo.refs()
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert repo.refs() == refs
+    assert "None" not in _output(result)
+    assert (
+        f"B: deleted since the snapshot, and {path} has it checked out."
+    ) in result.stderr
+    assert (
+        f"P: at {repo.tip('P')}. restack can check this tip only once B "
+        f"exists. Restore B as its own line says, then run `"
+    ) in result.stderr
+    assert "aborted/P" not in result.stderr
+    recreate = f"git update-ref refs/heads/B {there} ''"
+    assert f":\n      {recreate}\n" in result.stderr
+    _run_way_out(repo, [recreate])
+
+    # With B back, the reconcile proves P from B's rebase.
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PB"} == old
+
+
+def test_way_out_lists_a_deleted_passenger(repo):
+    path, old = _passenger_finished_by_hand(repo)
+    repo.git("update-ref", "-d", "refs/heads/P")
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert _left(result)["P"] == (None, old["P"])
+    assert not [c for c in _way_out(result) if "refs/heads/P" in c]
+
+
+def test_abort_after_a_recorded_passenger_is_deleted(repo):
+    # C's conflict keeps the session open after --continue records B, so
+    # --abort reads B's recorded carried tip instead of reconciling it.
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("B", "P", [("main.txt", "B\n")])
+    c = repo.branch("C", "B", [("main.txt", "C\n")])
+    repo.advance_main("main.txt", "main\nmore\n")
+    old = {name: repo.tip(name) for name in "PBC"}
+    assert repo.run(cwd=c).returncode == 3
+    _resolve(repo, path, "main.txt", "B\nmore\n")
+    repo.git("rebase", "--continue", cwd=path)
+    new = repo.tip("P")
+    assert repo.run("--continue", cwd=c).returncode == 3
+    (b,) = [b for b in repo.state()["branches"] if b["ref"] == "refs/heads/B"]
+    assert b["carried_tips"] == {"refs/heads/P": new}
+    repo.git("update-ref", "-d", "refs/heads/P")
+
+    result = repo.run("--abort", cwd=c)
+
+    assert result.returncode == 4, _output(result)
+    assert "None" not in _output(result)
+    recreate = f"git update-ref refs/heads/P {old['P']} ''"
+    assert "P: deleted since the snapshot. To let --abort finish" in (
+        result.stderr
+    )
+    assert f"restack --abort` again:\n      {recreate}" in result.stderr
+    _run_way_out(repo, [recreate])
+
+    result = repo.run("--abort", cwd=c)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in "PBC"} == old
+
+
 def test_abort_leaves_a_pending_mover_alone(repo):
     paths = _amended(repo, conflict=True)
     old_b = repo.tip("B")
@@ -1017,6 +1521,10 @@ def _left(result):
     for line in lines[start + 1 :]:
         if not line.startswith("    "):
             break
+        if line.split()[1] == "deleted,":
+            name, _deleted, _snapshot, snapshot = line.split()
+            left[name] = (None, snapshot)
+            continue
         name, _at, tip, _snapshot, snapshot = line.split()
         left[name] = (tip.rstrip(","), snapshot)
     return left
