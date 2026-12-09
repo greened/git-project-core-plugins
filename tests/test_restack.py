@@ -1033,7 +1033,7 @@ def test_way_out_leaves_a_branch_in_a_worktree(repo):
     result = repo.run("--abort", cwd=paths.C)
 
     assert result.returncode == 4, _output(result)
-    (restore, _mv) = _way_out(result)
+    restore, _mv = _way_out(result)
     assert restore.startswith("git update-ref refs/heads/B ")
     assert _left(result) == {"A": (repo.tip("A"), old)}
     # The warning comes before the commands, which end the session.
