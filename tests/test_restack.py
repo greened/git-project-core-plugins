@@ -237,6 +237,7 @@ def _clargs(**kwargs):
         "not_rewritten": [],
         "tree": False,
         "autosquash": False,
+        "interactive": False,
         "dry_run": False,
         "no_hook": False,
         "check": False,
@@ -1738,6 +1739,368 @@ def test_state_lists_the_stack_from_the_start(repo):
     assert rows["refs/heads/A"]["mover"] == "refs/heads/B"
     assert rows["refs/heads/B"]["carries"] == ["refs/heads/A"]
     assert [s["tip"] for s in state["snapshot"]] == list(old.values())
+
+
+# --interactive
+
+
+def _sequence_editor(repo, action=None, subject=None):
+    """Return a sequence editor and its log. It logs the first subject of
+    each todo list it opens, and turns each pick into action in a list
+    that holds subject.
+
+    """
+    log = repo.base / "todo.log"
+    script = repo.base / "sequence-editor"
+    script.write_text(f"""#!{sys.executable}
+import re, sys
+text = open(sys.argv[1]).read()
+subject = re.search(r"^pick \\S+ (?:# )?(.*)$", text, re.M)[1]
+open({str(log)!r}, "a").write(subject + "\\n")
+if {action!r} and {subject!r} in text:
+    text = re.sub(r"^pick ", {action!r} + " ", text, flags=re.M)
+open(sys.argv[1], "w").write(text)
+""")
+    script.chmod(0o755)
+    return str(script), log
+
+
+@pytest.mark.parametrize("via", ["env", "config"])
+def test_interactive_changed_patch_exits_0(repo, monkeypatch, via):
+    paths = _linear(repo)
+    editor, log = _sequence_editor(repo, "drop", "C: c.txt")
+    status = repo.base / "status"
+    repo.git(
+        "config",
+        "project.restack.finish",
+        f'echo "$GIT_PROJECT_RESTACK_STATUS" > {status}',
+    )
+    if via == "env":
+        monkeypatch.setenv("GIT_SEQUENCE_EDITOR", editor)
+    else:
+        monkeypatch.delenv("GIT_SEQUENCE_EDITOR", raising=False)
+        repo.git("config", "sequence.editor", editor)
+
+    result = repo.run("-i", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert "C: git rebase --merge --interactive " in result.stdout
+    assert log.read_text().split("\n")[:-1] == [
+        "A: a.txt",
+        "B: b.txt",
+        "C: c.txt",
+    ]
+    assert repo.log("C") == ["B: b.txt", "A: a.txt"]
+    (report,) = repo.history()
+    assert [r["patch"] for r in report["report"]] == [
+        "SAME",
+        "SAME",
+        "DIFFERS",
+    ]
+    assert "a changed patch does not change the exit status" in result.stdout
+    assert status.read_text() == "0\n"
+
+
+def test_interactive_rebases_a_mover_already_in_place(repo, monkeypatch):
+    paths = _linear(repo)
+    assert repo.run(cwd=paths.C).returncode == 0
+    editor, log = _sequence_editor(repo)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", editor)
+
+    result = repo.run("--interactive", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert "already in place" not in result.stdout
+    assert len(log.read_text().split("\n")[:-1]) == 3
+
+
+def test_interactive_without_a_terminal_needs_an_editor(repo, monkeypatch):
+    paths = _linear(repo)
+    monkeypatch.delenv("GIT_SEQUENCE_EDITOR", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    refs = repo.refs()
+
+    result = repo.run("-i", cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "GIT_EDITOR or core.editor alone is not enough" in result.stderr
+    assert "GIT_SEQUENCE_EDITOR=<cmd>" in result.stderr
+    assert repo.refs() == refs
+    assert not repo.state_file.exists()
+
+
+def test_interactive_stop_then_continue_stays_interactive(repo, monkeypatch):
+    paths = _linear(repo)
+    editor, log = _sequence_editor(repo, "edit", "A: a.txt")
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", editor)
+
+    result = repo.run("-i", cwd=paths.C)
+
+    assert result.returncode == 3, _output(result)
+    assert "STOPPED restacking A" in result.stdout
+    assert "`git rebase --edit-todo`" in result.stdout
+    assert "--skip` discards uncommitted changes in" in result.stdout
+    assert repo.state()["interactive"] is True
+    assert log.read_text().split("\n")[:-1] == ["A: a.txt"]
+
+    refused = repo.run("--continue", "-i", cwd=paths.C)
+    assert refused.returncode == 2, _output(refused)
+    assert "--continue takes no --interactive" in refused.stderr
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert log.read_text().split("\n")[:-1] == [
+        "A: a.txt",
+        "B: b.txt",
+        "C: c.txt",
+    ]
+    assert repo.log("C") == ["C: c.txt", "B: b.txt", "A: a.txt"]
+
+
+def test_continue_a_state_with_no_interactive_key(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    assert "interactive" not in repo.state()
+    repo.git("config", "--unset", "project.restack.postmove")
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert "--interactive" not in result.stdout
+
+
+def test_interactive_abort_restores_a_passenger_its_mover_left(
+    repo, monkeypatch
+):
+    paths = SimpleNamespace()
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    old = {"P": repo.tip("P")}
+    paths.A = repo.branch("A", "P", ["a.txt"])
+    paths.B = repo.branch("B", "A", ["b.txt"])
+    old.update(A=repo.tip("A"), B=repo.tip("B"))
+    # Move each update-ref line to the top, so P lands on the new base
+    # while every pick fast-forwards and A keeps its tip.
+    editor = repo.base / "hoist"
+    editor.write_text(f"""#!{sys.executable}
+import sys
+lines = open(sys.argv[1]).read().splitlines(keepends=True)
+up = [line for line in lines if line.startswith("update-ref ")]
+rest = [line for line in lines if not line.startswith("update-ref ")]
+open(sys.argv[1], "w").write("".join(up + rest))
+""")
+    editor.chmod(0o755)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", str(editor))
+    _fail_hook(repo, "B")
+    stopped = repo.run("-i", cwd=paths.B)
+    assert stopped.returncode == 4, _output(stopped)
+    assert repo.tip("A") == old["A"]
+    assert repo.tip("P") == repo.tip("main")
+    assert _left(stopped) == {}
+    assert (
+        f"git update-ref refs/heads/P {old['P']} {repo.tip('P')}"
+        in _way_out(stopped)
+    )
+
+    result = repo.run("--abort", cwd=paths.B)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in old} == old
+
+
+def _interactive_edit_stop(repo, monkeypatch):
+    """main <- P <- A, with P in no worktree and A already in place. The
+    restack runs with -i, and the editor moves the update-ref line to the
+    top and turns the first pick into an edit, so the rebase of A stops
+    before it writes P.
+
+    """
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("A", "P", ["a.txt"])
+    old = {name: repo.tip(name) for name in "PA"}
+    editor = repo.base / "hoist-edit"
+    editor.write_text(f"""#!{sys.executable}
+import re, sys
+lines = open(sys.argv[1]).read().splitlines(keepends=True)
+up = [line for line in lines if line.startswith("update-ref ")]
+rest = [line for line in lines if not line.startswith("update-ref ")]
+text = re.sub(r"^pick ", "edit ", "".join(rest), count=1, flags=re.M)
+open(sys.argv[1], "w").write("".join(up) + text)
+""")
+    editor.chmod(0o755)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", str(editor))
+    stopped = repo.run("-i", cwd=path)
+    assert stopped.returncode == 3, _output(stopped)
+    assert {name: repo.tip(name) for name in old} == old
+    return path, old
+
+
+def test_interactive_abort_after_a_stop_restores_everything(repo, monkeypatch):
+    path, old = _interactive_edit_stop(repo, monkeypatch)
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in old} == old
+    assert repo.out("symbolic-ref", "HEAD", cwd=path) == "refs/heads/A"
+    assert repo.out("status", "--porcelain", cwd=path) == ""
+
+
+def test_interactive_abort_after_a_stop_finished_by_hand(repo, monkeypatch):
+    path, old = _interactive_edit_stop(repo, monkeypatch)
+    repo.git("rebase", "--continue", cwd=path)
+    assert repo.tip("A") == old["A"]
+    assert repo.tip("P") == repo.tip("main")
+
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in old} == old
+    assert repo.out("status", "--porcelain", cwd=path) == ""
+
+
+def test_interactive_conflict_then_skip(repo, monkeypatch):
+    paths = _conflict_on_c(repo)
+    editor, _log = _sequence_editor(repo)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", editor)
+    result = repo.run("-i", cwd=paths.C)
+    assert result.returncode == 3, _output(result)
+    assert "`git-project restack --skip` drops the commit" in result.stdout
+
+    result = repo.run("--skip", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("C") == repo.tip("B")
+
+
+def test_interactive_emptied_todo_list_stops(repo, monkeypatch):
+    paths = _linear(repo)
+    editor = repo.base / "empty"
+    editor.write_text('#!/bin/sh\n: > "$1"\n')
+    editor.chmod(0o755)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", str(editor))
+    old = repo.tip("A")
+
+    result = repo.run("-i", cwd=paths.C)
+
+    assert result.returncode == 3, _output(result)
+    assert "as when the todo list is emptied" in result.stderr
+    assert "end the session by hand" not in result.stderr
+    assert repo.tip("A") == old
+
+    noop, _log = _sequence_editor(repo)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", noop)
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.log("C") == ["C: c.txt", "B: b.txt", "A: a.txt"]
+
+
+def test_interactive_continue_needs_an_editor(repo, monkeypatch):
+    paths = _linear(repo)
+    editor, _log = _sequence_editor(repo, "edit", "A: a.txt")
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", editor)
+    assert repo.run("-i", cwd=paths.C).returncode == 3
+    monkeypatch.delenv("GIT_SEQUENCE_EDITOR")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    refs = repo.refs()
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "stdin is not a terminal" in result.stderr
+    assert repo.refs() == refs
+    assert repo.state()["interactive"] is True
+
+
+def test_interactive_empty_sequence_editor_counts_as_set(repo, monkeypatch):
+    paths = _linear(repo)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", "")
+
+    result = repo.run("-i", "--check", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+
+
+def test_interactive_dry_run_skips_the_editor_check(repo, monkeypatch):
+    paths = _linear(repo)
+    monkeypatch.delenv("GIT_SEQUENCE_EDITOR", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+
+    dry = repo.run("-i", "--dry-run", cwd=paths.C)
+    check = repo.run("-i", "--check", cwd=paths.C)
+
+    assert dry.returncode == 0, _output(dry)
+    assert "rebase --merge --interactive" in dry.stdout
+    assert check.returncode == 2, _output(check)
+    assert "stdin is not a terminal" in check.stderr
+
+
+def test_interactive_not_stacked_exits_1(repo, monkeypatch):
+    paths = _linear(repo)
+    editor, _log = _sequence_editor(repo)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", editor)
+    verdicts = restack._Restack.verdicts
+
+    def not_stacked(self, state):
+        table = verdicts(self, state)
+        table[-1]["patch"] = "NOT-STACKED"
+        return table
+
+    monkeypatch.setattr(restack._Restack, "verdicts", not_stacked)
+
+    assert _in_process(monkeypatch, paths.C, interactive=True) == 1
+
+
+def test_abort_leaves_a_passenger_moved_before_the_shortcut(repo, monkeypatch):
+    paths = SimpleNamespace()
+    paths.A = repo.branch("A", "main", ["a.txt"])
+    repo.branch("P", "A", ["p.txt"], worktree=False)
+    old = repo.tip("P")
+    paths.B = repo.branch("B", "P", ["b.txt"])
+    paths.C = repo.branch("C", "B", ["c.txt"])
+    shortcut = restack._Restack.shortcut
+
+    # The user moves P, and commits on C, while restack runs.
+    def moved_by_hand(self, state, m, up, np):
+        if m["ref"] == "refs/heads/B":
+            repo.git("branch", "-f", "P", "A")
+            repo.commit("extra.txt", "extra\n", "C: extra", cwd=paths.C)
+        return shortcut(self, state, m, up, np)
+
+    monkeypatch.setattr(restack._Restack, "shortcut", moved_by_hand)
+    assert _in_process(monkeypatch, paths.C) == 4
+    (b,) = (b for b in repo.state()["branches"] if b["ref"].endswith("/B"))
+    assert b["carried_tips"] == {"refs/heads/P": repo.tip("A")}
+
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("P") == repo.tip("A") != old
+
+
+def test_editor_problems_with_a_closed_stdin(repo, monkeypatch):
+    paths = _linear(repo)
+    monkeypatch.delenv("GIT_SEQUENCE_EDITOR", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setattr(sys, "stdin", None)
+
+    assert _in_process(monkeypatch, paths.C, interactive=True) == 2
+
+
+def test_non_boolean_interactive_fails_validation(repo):
+    paths = _linear(repo)
+    _fail_hook(repo, "A")
+    assert repo.run(cwd=paths.C).returncode == 4
+    state = repo.state()
+    state["interactive"] = "yes"
+    repo.write_state(state)
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "interactive is not a boolean" in result.stderr
 
 
 # Hooks

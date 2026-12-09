@@ -1994,6 +1994,7 @@ def test_multirepo_restack_preflight_refusal(mr):
         (("tools", "restack", "--onto", "abcd", "top"), "reads as a commit"),
         (("tools", "restack", "--onto", "x~1", "top"), "is not a ref name"),
         (("tools", "restack", "--upstream", "x", "top"), "--upstream"),
+        (("tools", "restack", "-i", "top"), "cannot pass --interactive"),
         (("tools", "restack", "--check", "top"), "passes --check itself"),
     ],
 )

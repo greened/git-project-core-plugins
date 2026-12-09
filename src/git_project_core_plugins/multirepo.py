@@ -744,6 +744,11 @@ def _restack_args(clargs, args):
             f"with restack --continue in the member that stopped, then run "
             f"the same multirepo command again"
         )
+    if parsed.interactive:
+        return _restack_refusal(
+            "multirepo cannot pass --interactive to restack. Run restack "
+            "--interactive in each member's top worktree instead"
+        )
     if parsed.onto:
         problem = _onto_problem(parsed.onto)
         if problem:
@@ -1368,8 +1373,8 @@ class MultirepoPlugin(Plugin):
     the ``--check`` run, since each member checks itself and nothing is
     written. ``--onto`` must name a ref in each member, and is refused
     when it is not a ref name or is 4 to 64 hex digits, as a commit id
-    is. ``-j``, ``--upstream``, ``--continue``, ``--skip`` and
-    ``--abort`` are refused with restack.
+    is. ``-j``, ``--upstream``, ``--interactive``, ``--continue``,
+    ``--skip`` and ``--abort`` are refused with restack.
 
     The members run one at a time by default, attached to the terminal,
     each after a ``== <member>`` line. ``-j <n>`` runs up to <n> of them at

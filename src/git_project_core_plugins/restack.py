@@ -29,7 +29,7 @@ Summary:
 git-project restack [--target <ref>] [--onto <ref>] [--upstream <commit>]
                     [--exec <cmd>] [--drop <branch>]...
                     [--not-rewritten <branch>]... [--tree] [--autosquash]
-                    [--dry-run] [--no-hook] [<branch>]
+                    [--interactive] [--dry-run] [--no-hook] [<branch>]
 git-project restack --continue [--no-hook]
 git-project restack --skip [--no-hook]
 git-project restack --abort
@@ -534,8 +534,9 @@ class _Restack:
         each field it reads, and names the recovery refs itself. A branch
         with no recorded tip may hold the user's commits, and update-ref
         does no checkout check, so a held branch or one an operation names
-        gets no line either. A passenger of a mover that did not rebase has
-        no recorded tip.
+        gets no line either. A passenger of a pending mover has no recorded
+        tip, and without --interactive neither has one of a mover left at
+        its snapshot tip.
 
         """
         try:
@@ -570,9 +571,10 @@ class _Restack:
                     recorded = b.get("new_tip")
                 elif b["kind"] == _PASSENGER:
                     carrier = by_ref.get(b.get("mover"), {})
-                    if carrier.get("status") == _PENDING or carrier.get(
-                        "new_tip"
-                    ) == carrier.get("tip"):
+                    if carrier.get("status") == _PENDING or (
+                        carrier.get("new_tip") == carrier.get("tip")
+                        and state.get("interactive") is not True
+                    ):
                         recorded = None
                     else:
                         tips = carrier.get("carried_tips") or {}
@@ -666,6 +668,7 @@ class _Restack:
             ("--not-rewritten", a.not_rewritten),
             ("--tree", a.tree),
             ("--autosquash", a.autosquash),
+            ("--interactive", a.interactive),
             ("--dry-run", a.dry_run),
             ("<branch>", a.branch),
         ):
@@ -690,6 +693,31 @@ class _Restack:
                 [f"another restack holds the lock {path}"]
             ) from None
         self.lock_fd = fd
+
+    def editor_problems(self):
+        """Return why git cannot open the todo list for editing, if it
+        cannot.
+
+        """
+        # A closed stdin leaves sys.stdin None. git uses
+        # GIT_SEQUENCE_EDITOR even when it is empty.
+        tty = sys.stdin is not None and sys.stdin.isatty()
+        if tty or "GIT_SEQUENCE_EDITOR" in os.environ:
+            return []
+        proc = _git(
+            self.cwd, "config", "--get", "sequence.editor", check=False
+        )
+        if proc.returncode == 0:
+            return []
+        return [
+            (
+                "--interactive opens each todo list in an editor, and stdin "
+                "is not a terminal, so GIT_EDITOR or core.editor alone is "
+                "not enough. Run restack from a terminal, or name an editor "
+                "that needs no terminal with GIT_SEQUENCE_EDITOR=<cmd> or "
+                "`git config sequence.editor <cmd>`"
+            )
+        ]
 
     def read_hooks(self):
         for name in ("postmove", "finish"):
@@ -724,6 +752,8 @@ class _Restack:
                 f"a restack is in progress, see {self.state_path}. Run "
                 f"{self.prog} restack --continue, --skip or --abort"
             )
+        if a.interactive and not a.dry_run:
+            problems += self.editor_problems()
         if not a.no_hook:
             self.read_hooks()
         state = _Discovery(self, check).run(problems)
@@ -924,7 +954,7 @@ class _Restack:
         }
         if not isinstance(state, dict):
             return ["it is not an object"]
-        if set(state) - {"report"} != top:
+        if set(state) - {"report", "interactive"} != top:
             return [f"its keys are {', '.join(sorted(state))}"]
         problems = []
 
@@ -950,6 +980,8 @@ class _Restack:
             problems.append("exec is not a string")
         if not isinstance(state["autosquash"], bool):
             problems.append("autosquash is not a boolean")
+        if not isinstance(state.get("interactive", False), bool):
+            problems.append("interactive is not a boolean")
         for key in ("fork", "base"):
             if not oid(state[key]):
                 problems.append(f"{key} is not an object id")
@@ -1092,13 +1124,19 @@ class _Restack:
 
     def shortcut(self, state, m, up, np):
         """Return whether git's own fast-forward test passes for m."""
-        if state["exec"] is not None or state["autosquash"]:
+        if (
+            state["exec"] is not None
+            or state["autosquash"]
+            or state.get("interactive")
+        ):
             return False
         bases = _out(self.cwd, "merge-base", "--all", up, m["tip"]).split()
         return bases == [np] and _is_ancestor(self.cwd, np, m["tip"])
 
     def rebase_args(self, state, m, np, up):
         args = ["rebase", "--merge"]
+        if state.get("interactive"):
+            args.append("--interactive")
         args.append("--update-refs" if m["carries"] else "--no-update-refs")
         if state["exec"] is not None:
             args += ["--exec", state["exec"]]
@@ -1212,9 +1250,24 @@ class _Restack:
             self.record_move(state, m)
             return
         if op == "ours":
-            self.report_stop(m)
+            self.report_stop(state, m)
             raise _StopError(
                 EXIT_CONFLICT, f"{_short(m['ref'])} stopped mid-rebase"
+            )
+        # git ends the rebase with no state when the todo list is emptied.
+        if (
+            state.get("interactive")
+            and op == "none"
+            and _rev(self.cwd, m["ref"]) == m["tip"]
+        ):
+            raise _StopError(
+                EXIT_CONFLICT,
+                f"{_short(m['ref'])}: git rebase exited with status {rc} "
+                f"and left {_short(m['ref'])} where it was, as when the "
+                f"todo list is emptied or the editor fails. Run "
+                f"`{self.prog} restack "
+                f"--continue` to rebase it again, or `{self.prog} restack "
+                f"--abort` to restore every branch",
             )
         raise _StopError(
             EXIT_FAILED,
@@ -1404,7 +1457,7 @@ class _Restack:
             f"      {keep}"
         )
 
-    def report_stop(self, m):
+    def report_stop(self, state, m):
         """Print what the resolver needs: the commit and both sides."""
         wt = m["worktree"]
         name = _short(m["ref"])
@@ -1438,10 +1491,29 @@ class _Restack:
             print(
                 "The rebase stopped with no conflicted file, as after a "
                 "failed --exec command or a commit that became empty."
+                if not state.get("interactive")
+                else "The rebase stopped with no conflicted file, as at an "
+                "edit or break in the todo list, at an invalid todo list, "
+                "after a failed --exec command or at a commit that became "
+                "empty."
+            )
+            if state.get("interactive"):
+                print(
+                    f"Fix an invalid todo list with `git rebase --edit-todo` "
+                    f"in {wt}."
+                )
+        if files:
+            skip = "drops the commit"
+        else:
+            # git rebase --skip resets the worktree hard, and at an edit or
+            # break the commit is already applied.
+            skip = (
+                f"discards uncommitted changes in {wt} and drops the commit "
+                f"only if it became empty"
             )
         print(
             f"Then run `{self.prog} restack --continue`. "
-            f"`{self.prog} restack --skip` drops the commit, and "
+            f"`{self.prog} restack --skip` {skip}, and "
             f"`{self.prog} restack --abort` restores every branch."
         )
 
@@ -1499,11 +1571,20 @@ class _Restack:
         self.save(state)
         report = self.archive()
         print(f"\nreport: {report}")
+        # An edited todo list changes patches on purpose.
+        ok = {"SAME"}
+        if state.get("interactive"):
+            ok |= {"CONTEXT-ONLY", "DIFFERS"}
         code = (
-            EXIT_OK
-            if all(r["patch"] == "SAME" for r in table)
-            else (EXIT_DIFFERS)
+            EXIT_OK if all(r["patch"] in ok for r in table) else EXIT_DIFFERS
         )
+        if state.get("interactive") and any(
+            r["patch"] in ("CONTEXT-ONLY", "DIFFERS") for r in table
+        ):
+            print(
+                "--interactive: a changed patch does not change the exit "
+                "status"
+            )
         command = self.hooks.get("finish")
         if command and not self.clargs.no_hook:
             env = dict(
@@ -1603,6 +1684,10 @@ class _Restack:
 
     def resume(self, skip):
         state = self.load()
+        if state.get("interactive"):
+            problems = self.editor_problems()
+            if problems:
+                raise _refused(problems)
         if not self.clargs.no_hook:
             self.read_hooks()
         if skip:
@@ -1638,6 +1723,16 @@ class _Restack:
                 # moved since stays unrecorded, and the check refuses it.
                 m["carried_tips"] = self.carried_tips(state, m)
                 changed = True
+            elif (
+                op == "none"
+                and state.get("interactive") is True
+                and self.tip_class(m, m["new_parent"]) == "snapshot"
+            ):
+                # -i rebases a mover already in place, so a finished rebase
+                # can leave it at its snapshot tip. Only the reflog tells
+                # that from a rebase that never ran.
+                m["carried_tips"] = self.carried_tips(state, m)
+                changed = True
         if changed:
             self.save(state)
 
@@ -1661,11 +1756,22 @@ class _Restack:
         named = _named_by_operations(records)
         alone = set()
         for m in movers:
+            in_place = m["status"] == _DONE and m["new_tip"] == m["tip"]
             if m["status"] == _PENDING or (
-                m["status"] == _DONE and m["new_tip"] == m["tip"]
+                in_place and not state.get("interactive")
             ):
                 alone.add(m["ref"])
                 alone.update(m["carries"])
+            elif in_place:
+                # An edited todo list can move a passenger and not its
+                # mover. -i never takes the shortcut, which records each
+                # passenger's tip as it finds it.
+                alone.add(m["ref"])
+                alone.update(
+                    p
+                    for p in m["carries"]
+                    if m["carried_tips"].get(p) == by_ref[p]["tip"]
+                )
         alone.update(
             b["ref"] for b in state["branches"] if b["kind"] == _DROPPED
         )
@@ -2028,7 +2134,7 @@ class _Discovery:
         if problems:
             raise _refused(problems)
 
-        return {
+        state = {
             "version": _STATE_VERSION,
             "mode": _MODE,
             "session": None,
@@ -2044,6 +2150,10 @@ class _Discovery:
             "snapshot": [],
             "aborted": [],
         }
+        # An older restack refuses a state with an unknown key.
+        if a.interactive:
+            state["interactive"] = True
+        return state
 
     def target(self, top, problems):
         """Return the target's full ref, or None, its commit, and its name
@@ -2383,8 +2493,8 @@ class RestackPlugin(Plugin):
       git <project> restack [--target <ref>] [--onto <ref>]
                             [--upstream <commit>] [--exec <cmd>]
                             [--drop <branch>]... [--not-rewritten <branch>]...
-                            [--tree] [--autosquash] [--dry-run] [--no-hook]
-                            [<branch>]
+                            [--tree] [--autosquash] [--interactive]
+                            [--dry-run] [--no-hook] [<branch>]
       git <project> restack --continue [--no-hook]
       git <project> restack --skip [--no-hook]
       git <project> restack --abort
@@ -2440,6 +2550,19 @@ class RestackPlugin(Plugin):
     ``--dry-run`` also prints each ``git rebase``. Neither writes
     anything.
 
+    ``--interactive`` (``-i``) runs each mover's rebase with
+    ``--interactive``, so git opens its todo list for editing, and every
+    mover is rebased, even one already in place. A stop at an ``edit``
+    or ``break`` line exits with status 3, as a conflict does, and
+    ``--continue`` rebases the rest interactively too. A rebase that
+    ends with no rebase in progress and the branch unmoved, as when the
+    todo list is emptied or the editor fails, also exits with status 3.
+    Run ``restack --continue`` to open it again, or ``restack --abort``.
+    When stdin is not a terminal, restack refuses unless
+    ``GIT_SEQUENCE_EDITOR`` or ``sequence.editor`` names the editor.
+    Under ``--interactive``, a changed patch does not change the exit
+    status.
+
     restack anchors each branch's old tip under
     ``refs/<project>-restack/<session>/snapshot/`` and keeps its state in
     ``<project>-restack/state.json`` in the git common directory. A
@@ -2456,9 +2579,12 @@ class RestackPlugin(Plugin):
     only its context moved, ``DIFFERS`` that it changed and
     ``NOT-STACKED`` that the branch is not on its new parent.
 
-    The exit status is 0 when every branch is ``SAME``, 1 when some branch
-    is not, 2 for a refusal, 3 for a conflict or a stopped ``--exec`` and
-    4 for a git, hook or internal failure.
+    The exit status is 0 when every branch is ``SAME``, or with
+    ``--interactive`` ``SAME``, ``CONTEXT-ONLY`` or ``DIFFERS``, 1 when
+    some branch is not, 2 for a refusal, 3 for a conflict, a stopped
+    ``--exec``, any other stop mid-rebase or, under ``--interactive``, a
+    rebase that left its branch unmoved, and 4 for a git, hook or
+    internal failure.
 
     The config command ``<project>.restack.postmove`` runs in each mover's
     worktree after it moves, and ``<project>.restack.finish`` runs once at
@@ -2539,6 +2665,12 @@ class RestackPlugin(Plugin):
             "--autosquash",
             action="store_true",
             help="Fold fixup!, squash! and amend! commits while rebasing",
+        )
+        parser.add_argument(
+            "-i",
+            "--interactive",
+            action="store_true",
+            help="Open each mover's rebase todo list for editing",
         )
         parser.add_argument(
             "--dry-run",
