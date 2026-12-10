@@ -31,6 +31,18 @@ ChangeLog
 `Unreleased`_
 -------------
 
+`0.1.7`_ - 2026-12-10
+---------------------
+Added
+.....
+- restack reads its ``--autosquash`` default from the boolean
+  ``<project>.restack.autosquash``, and ``--no-autosquash`` overrides it.
+- ``restack --interactive`` (``-i``) runs each mover's rebase with ``--interactive``, so git opens its todo list for editing, and ``--continue`` rebases the rest interactively too. Under ``--interactive``, a changed patch does not change the exit status. When stdin is not a terminal, restack refuses unless ``GIT_SEQUENCE_EDITOR`` or ``sequence.editor`` names the editor, and ``multirepo`` refuses ``--interactive``.
+
+Fixed
+.....
+- After a rebase that ``restack`` started is finished by hand, ``restack --continue``, ``restack --skip`` and ``restack --abort`` accept a passenger's new tip only when restack recorded it or the passenger's newest reflog entry shows that the rebase moved it. A passenger moved since, or one with no reflog, is no longer recorded or reset to its old tip. ``--continue``, ``--skip`` and ``--abort`` refuse it instead. For a moved passenger, the refusal prints the commands that keep its tip under the session's ``aborted/`` ref and put it back at its snapshot so that ``--abort`` can finish. When ``--abort`` also finds the passenger's mover deleted, it prints no command for the passenger and asks for the mover to be recreated first. For a deleted passenger or mover, it prints the command that recreates the branch at its snapshot, or, when a worktree whose directory still exists has it checked out, at the commit that worktree's HEAD reflog last recorded, when it records one. A branch that an operation in progress names gets no command. The manual way out lists each branch that was moved by hand or deleted, and gives no command that moves it.
+
 `0.1.6`_ - 2026-12-04
 ---------------------
 Fixed
@@ -339,7 +351,8 @@ Fixed
   404. Issues named ``unknown/greened``, a leftover from hatch's project
   template, and Documentation misspelled the package name.
 
-.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.1.6...HEAD
+.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.1.7...HEAD
+.. _0.1.7: https://github.com/greened/git-project-core-plugins/compare/v0.1.6...v0.1.7
 .. _0.1.6: https://github.com/greened/git-project-core-plugins/compare/v0.1.5...v0.1.6
 .. _0.1.5: https://github.com/greened/git-project-core-plugins/compare/v0.1.4...v0.1.5
 .. _0.1.4: https://github.com/greened/git-project-core-plugins/compare/v0.1.3...v0.1.4
