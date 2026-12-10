@@ -1237,7 +1237,7 @@ class _Restack:
                         m["hook"] = _DONE
                         self.save(state)
                         continue
-                    self.check_before_rebase(m)
+                    self.check_before_rebase(state, m)
                     m["status"] = _REBASING
                     m["new_parent"] = np
                     self.save(state)
@@ -1247,7 +1247,7 @@ class _Restack:
                     skip = False
                     self.rebase(state, m, ["rebase", action])
                 elif op == "none" and tip == "snapshot":
-                    self.check_before_rebase(m)
+                    self.check_before_rebase(state, m)
                     self.rebase(state, m, self.rebase_args(state, m, np, up))
                 elif op == "none" and tip == "moved":
                     print(f"{_short(m['ref'])}: the rebase finished")
@@ -1257,7 +1257,14 @@ class _Restack:
                     raise self.row_stop(m, op, tip)
         return self.finish(state)
 
-    def check_before_rebase(self, m):
+    def check_before_rebase(self, state, m):
+        """Stop when m or one of its passengers changed since the snapshot.
+        The rebase could carry a passenger moved by hand, and recording it
+        would let --abort discard the move. An interactive rebase git
+        finished can leave m at its snapshot tip, so a passenger of a
+        rebasing m may also be at a tip its reflog proves that rebase wrote.
+
+        """
         head = _symbolic_head(m["worktree"])
         tip = _rev(self.cwd, m["ref"])
         if head != m["ref"] or tip != m["tip"]:
@@ -1267,6 +1274,15 @@ class _Restack:
                 f"{m['worktree']} has {head or 'a detached HEAD'} checked "
                 f"out, and the branch is at {tip}, not {m['tip']}",
             )
+        # Each passenger rides with the first mover whose range holds it,
+        # so before m's first rebase any change to one was made by hand,
+        # even one whose reflog looks like update-refs.
+        tips = {}
+        if m["status"] == _REBASING and state.get("interactive") is True:
+            tips = self.carried_tips(state, m)
+        self.check_passengers(
+            state, m, tips, f"cannot rebase {_short(m['ref'])}:"
+        )
 
     def rebase(self, state, m, args):
         """Run git rebase in m's worktree, then record the move or stop."""
@@ -1378,8 +1394,19 @@ class _Restack:
         by hand.
 
         """
+        self.check_passengers(
+            state,
+            m,
+            self.carried_tips(state, m),
+            f"cannot record the rebase of {_short(m['ref'])}:",
+        )
+
+    def check_passengers(self, state, m, tips, heading):
+        """Stop, under heading, when a passenger of m is at neither its
+        snapshot tip nor its tip in tips.
+
+        """
         snapshot = {b["ref"]: b["tip"] for b in state["branches"]}
-        tips = self.carried_tips(state, m)
         records = _worktrees(self.cwd)
         held = {r["branch"]: r["worktree"] for r in records if "branch" in r}
         named = _named_by_operations(records)
@@ -1395,12 +1422,7 @@ class _Restack:
         if problems:
             raise _StopError(
                 EXIT_FAILED,
-                "\n  ".join(
-                    [
-                        f"cannot record the rebase of {_short(m['ref'])}:",
-                        *problems,
-                    ]
-                ),
+                "\n  ".join([heading, *problems]),
             )
 
     def unrecorded(self, ref, tip, snapshot, held, named, then):

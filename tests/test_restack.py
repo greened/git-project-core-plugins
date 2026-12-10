@@ -1149,6 +1149,127 @@ def test_continue_after_a_rebase_finished_by_hand_stops_on_a_moved_passenger(
     assert {name: repo.tip(name) for name in "PB"} == old
 
 
+def test_continue_after_a_rebase_aborted_by_hand_stops_on_a_moved_passenger(
+    repo,
+):
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("B", "P", [("main.txt", "B\n"), "b.txt"])
+    repo.advance_main("main.txt", "main\nmore\n")
+    old = {name: repo.tip(name) for name in "PB"}
+    assert repo.run(cwd=path).returncode == 3
+    repo.git("rebase", "--abort", cwd=path)
+    # B~1 is inside B's range, so a new rebase would carry P.
+    mine = repo.out("rev-parse", "B~1")
+    repo.git("branch", "-f", "P", mine)
+    refs = repo.refs()
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert "cannot rebase B:" in result.stderr
+    assert repo.refs() == refs
+
+    keep = _put_back(repo, result, mine, old["P"])
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in old} == old
+    _run_way_out(repo, [keep])
+    assert repo.tip("P") == mine
+
+
+def test_continue_stops_on_a_passenger_moved_before_its_mover_rebases(repo):
+    paths = SimpleNamespace()
+    paths.B = repo.branch("B", "main", [("main.txt", "B\n")])
+    repo.branch("P", "B", ["p.txt"], worktree=False)
+    paths.C = repo.branch("C", "P", ["c1.txt", "c2.txt"])
+    repo.advance_main("main.txt", "main\nmore\n")
+    old = {name: repo.tip(name) for name in "BPC"}
+    assert repo.run(cwd=paths.C).returncode == 3
+    _resolve(repo, paths.B, "main.txt", "B\n")
+    # C~1 is inside C's range, so C's first rebase would carry P.
+    mine = repo.out("rev-parse", "C~1")
+    repo.git("branch", "-f", "P", mine)
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "cannot rebase C:" in result.stderr
+    assert repo.tip("P") == mine
+    assert repo.tip("C") == old["C"]
+    (c,) = [b for b in repo.state()["branches"] if b["ref"] == "refs/heads/C"]
+    assert c["status"] == "pending"
+
+    _put_back(repo, result, mine, old["P"])
+    result = repo.run("--abort", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in old} == old
+
+
+def _user_update_refs_moves_p(repo, start, upstream):
+    """Move P with the user's own git rebase --update-refs, run in another
+    worktree on a branch at start, and return P's new tip.
+
+    """
+    old = repo.tip("P")
+    base = repo.out(
+        "commit-tree", f"{upstream}^{{tree}}", "-p", upstream, "-m", "base"
+    )
+    path = repo.base / "wt-user"
+    repo.git("worktree", "add", "-q", "-b", "user", str(path), start)
+    repo.git(
+        "rebase", "-q", "--update-refs", "--onto", base, upstream, cwd=path
+    )
+    repo.git("worktree", "remove", str(path))
+    repo.git("branch", "-D", "user")
+    mine = repo.tip("P")
+    assert mine != old
+    assert repo.out("rev-parse", "P@{1}") == old
+    assert repo.out("log", "-g", "-n", "1", "--format=%gs", "P") == (
+        "rewritten during rebase"
+    )
+    return mine
+
+
+def test_continue_stops_on_a_user_update_refs_before_the_mover_rebases(repo):
+    paths = SimpleNamespace()
+    paths.B = repo.branch("B", "main", [("main.txt", "B\n")])
+    repo.branch("P", "B", ["p.txt"], worktree=False)
+    paths.C = repo.branch("C", "P", ["c1.txt", "c2.txt"])
+    repo.advance_main("main.txt", "main\nmore\n")
+    old = {name: repo.tip(name) for name in "BPC"}
+    assert repo.run(cwd=paths.C).returncode == 3
+    _resolve(repo, paths.B, "main.txt", "B\n")
+    mine = _user_update_refs_moves_p(repo, "C", old["B"])
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 4, _output(result)
+    assert "cannot rebase C:" in result.stderr
+    assert repo.tip("P") == mine
+    assert repo.tip("C") == old["C"]
+
+
+def test_continue_after_a_rebase_aborted_by_hand_stops_on_a_user_update_refs(
+    repo,
+):
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("B", "P", [("main.txt", "B\n"), "b.txt"])
+    repo.advance_main("main.txt", "main\nmore\n")
+    old = {name: repo.tip(name) for name in "PB"}
+    assert repo.run(cwd=path).returncode == 3
+    repo.git("rebase", "--abort", cwd=path)
+    mine = _user_update_refs_moves_p(repo, "B", "main~1")
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert "cannot rebase B:" in result.stderr
+    assert repo.tip("P") == mine
+    assert repo.tip("B") == old["B"]
+
+
 @pytest.mark.parametrize("command", ["--abort", "--continue"])
 def test_moved_passenger_an_operation_names_gets_no_command(repo, command):
     path, _old = _passenger_finished_by_hand(repo)
@@ -2039,6 +2160,53 @@ def test_interactive_emptied_todo_list_stops(repo, monkeypatch):
 
     assert result.returncode == 0, _output(result)
     assert repo.log("C") == ["C: c.txt", "B: b.txt", "A: a.txt"]
+
+
+def test_interactive_emptied_todo_list_then_continue_stops_on_a_moved_passenger(
+    repo, monkeypatch
+):
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("A", "P", ["a1.txt", "a2.txt"])
+    repo.advance_main()
+    old = {name: repo.tip(name) for name in "PA"}
+    editor = repo.base / "empty"
+    editor.write_text('#!/bin/sh\n: > "$1"\n')
+    editor.chmod(0o755)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", str(editor))
+    assert repo.run("-i", cwd=path).returncode == 3
+    # A~1 is inside A's range, so a new rebase would carry P.
+    mine = repo.out("rev-parse", "A~1")
+    repo.git("branch", "-f", "P", mine)
+    noop, _log = _sequence_editor(repo)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", noop)
+    refs = repo.refs()
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert "cannot rebase A:" in result.stderr
+    assert repo.refs() == refs
+
+    _put_back(repo, result, mine, old["P"])
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in old} == old
+
+
+def test_interactive_continue_after_a_stop_finished_by_hand(repo, monkeypatch):
+    path, old = _interactive_edit_stop(repo, monkeypatch)
+    repo.git("rebase", "--continue", cwd=path)
+    assert repo.tip("A") == old["A"]
+    assert repo.tip("P") == repo.tip("main")
+    noop, _log = _sequence_editor(repo)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", noop)
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("A") == old["A"]
+    assert repo.tip("P") == repo.tip("main")
 
 
 def test_interactive_continue_needs_an_editor(repo, monkeypatch):
