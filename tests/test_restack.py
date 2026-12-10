@@ -1207,6 +1207,66 @@ def test_continue_stops_on_a_passenger_moved_before_its_mover_rebases(repo):
     assert {name: repo.tip(name) for name in old} == old
 
 
+@pytest.mark.parametrize("action", ["--continue", "--skip"])
+def test_resume_stops_on_a_passenger_moved_during_the_stop(repo, action):
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("B", "P", [("main.txt", "B\n"), "b.txt"])
+    repo.advance_main("main.txt", "main\nmore\n")
+    old = {name: repo.tip(name) for name in "PB"}
+    assert repo.run(cwd=path).returncode == 3
+    mine = _move_passenger(repo, "moved")
+    _resolve(repo, path, "main.txt", "B\n")
+    refs = repo.refs()
+
+    result = repo.run(action, cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert "cannot resume the rebase of B:" in result.stderr
+    assert repo.refs() == refs
+    assert (repo.path / ".git/worktrees/wt-B/rebase-merge").is_dir()
+    aborted = f"refs/project-restack/{repo.state()['session']}/aborted/P"
+    assert f"If you resume instead, {mine} stays under {aborted}." in (
+        result.stderr
+    )
+
+    keep = _put_back(repo, result, mine, old["P"])
+    result = repo.run("--abort", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert {name: repo.tip(name) for name in old} == old
+    _run_way_out(repo, [keep])
+    assert repo.tip("P") == mine
+
+
+@pytest.mark.parametrize("action", ["--continue", "--skip"])
+def test_resume_after_putting_back_a_passenger_moved_during_the_stop(
+    repo, action
+):
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("B", "P", [("main.txt", "B\n"), "b.txt"])
+    repo.advance_main("main.txt", "main\nmore\n")
+    old = {name: repo.tip(name) for name in "PB"}
+    assert repo.run(cwd=path).returncode == 3
+    mine = _move_passenger(repo, "moved")
+    _resolve(repo, path, "main.txt", "B\n")
+    result = repo.run(action, cwd=path)
+    assert result.returncode == 4, _output(result)
+    assert (
+        "then run `git-project restack --continue` (or `--skip`) to resume, "
+        "or `git-project restack --abort`:\n" in result.stderr
+    )
+    _put_back(repo, result, mine, old["P"])
+
+    result = repo.run(action, cwd=path)
+
+    assert result.returncode not in (3, 4), _output(result)
+    assert repo.on("B")
+    # --skip drops the resolved commit, so P sits one commit lower.
+    below = "B~1" if action == "--skip" else "B~2"
+    assert repo.tip("P") == repo.out("rev-parse", below)
+    assert repo.log("P") == ["P: p.txt"]
+
+
 def _user_update_refs_moves_p(repo, start, upstream):
     """Move P with the user's own git rebase --update-refs, run in another
     worktree on a branch at start, and return P's new tip.
@@ -2921,3 +2981,128 @@ def test_prune_removes_old_sessions(repo):
     assert "20200101T000000Z-1.json" not in names
     assert "unreadable-x.json" not in names
     assert f"{recent}.json" in names
+
+
+def test_interactive_continue_twice_after_a_stop_finished_by_hand(
+    repo, monkeypatch
+):
+    path, old = _interactive_edit_stop(repo, monkeypatch)
+    repo.git("rebase", "--continue", cwd=path)
+    assert repo.tip("P") == repo.tip("main")
+    # P now sits at the new parent, so the next todo list leaves it out.
+    assert repo.run("--continue", cwd=path).returncode == 3
+    rebase = repo.path / ".git/worktrees/wt-A/rebase-merge"
+    assert rebase.is_dir()
+    assert not (rebase / "update-refs").exists()
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert repo.tip("A") == old["A"]
+    assert repo.tip("P") == repo.tip("main")
+
+
+def test_interactive_resume_stops_on_a_listed_passenger_with_a_rebase_reflog(
+    repo, monkeypatch
+):
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("B", "P", ["b.txt"])
+    repo.advance_main()
+    old = {name: repo.tip(name) for name in "PB"}
+    editor, _log = _sequence_editor(repo, "edit", "P: p.txt")
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", editor)
+    assert repo.run("-i", cwd=path).returncode == 3
+    update_refs = repo.path / ".git/worktrees/wt-B/rebase-merge/update-refs"
+    assert update_refs.read_text().split("\n")[:2] == [
+        "refs/heads/P",
+        old["P"],
+    ]
+    # git skips a ref that another worktree's rebase lists, so forge the
+    # reflog entry such a rebase would leave.
+    mine = repo.out("commit-tree", "P^{tree}", "-p", "P", "-m", "mine")
+    repo.git(
+        "update-ref",
+        "-m",
+        "rewritten during rebase",
+        "refs/heads/P",
+        mine,
+        old["P"],
+    )
+    refs = repo.refs()
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert "cannot resume the rebase of B:" in result.stderr
+    assert f"P: at {mine}, which restack has no record of writing" in (
+        result.stderr
+    )
+    assert repo.refs() == refs
+    assert update_refs.is_file()
+
+
+@pytest.mark.parametrize("way", ["--abort", "--continue"])
+def test_interactive_resume_with_a_listed_passenger_off_its_snapshot(
+    repo, monkeypatch, way
+):
+    repo.branch("P", "main", ["p.txt"], worktree=False)
+    path = repo.branch("A", "P", ["a.txt"])
+    old = {name: repo.tip(name) for name in "PA"}
+    # Sink the update-ref line below the last pick and edit the first
+    # pick, so a rebase finished by hand moves P to A.
+    editor = repo.base / "sink-edit"
+    editor.write_text(f"""#!{sys.executable}
+import re, sys
+lines = open(sys.argv[1]).read().splitlines(keepends=True)
+up = [line for line in lines if line.startswith("update-ref ")]
+rest = [line for line in lines if not line.startswith("update-ref ")]
+last = max(i for i, line in enumerate(rest) if line.startswith("pick "))
+rest[last + 1 : last + 1] = up
+text = re.sub(r"^pick ", "edit ", "".join(rest), count=1, flags=re.M)
+open(sys.argv[1], "w").write(text)
+""")
+    editor.chmod(0o755)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", str(editor))
+    assert repo.run("-i", cwd=path).returncode == 3
+    repo.git("rebase", "--continue", cwd=path)
+    assert repo.tip("P") == old["A"]
+    assert repo.run("--continue", cwd=path).returncode == 3
+    update_refs = repo.path / ".git/worktrees/wt-A/rebase-merge/update-refs"
+    assert update_refs.read_text().split("\n")[:2] == [
+        "refs/heads/P",
+        old["A"],
+    ]
+    mine = _move_passenger(repo, "moved")
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert "then run `git-project restack --abort`:\n" in result.stderr
+    assert "restack --continue" not in result.stderr
+    keep = _put_back(repo, result, mine, old["P"])
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    put = f"git update-ref refs/heads/P {old['A']} {old['P']}"
+    assert (
+        f"P: at its snapshot {old['P']}, but the rebase updates it only "
+        f"from {old['A']}, so the rebase cannot finish. Run "
+        f"`git-project restack --abort`, or put P at {old['A']} and run "
+        f"`git-project restack --continue` (or `--skip`):\n"
+        f"      {put}" in result.stderr
+    )
+    assert "--abort cannot restore it" not in result.stderr
+
+    if way == "--continue":
+        _run_way_out(repo, [put])
+    result = repo.run(way, cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    if way == "--abort":
+        assert {name: repo.tip(name) for name in old} == old
+        _run_way_out(repo, [keep])
+        assert repo.tip("P") == mine
+    else:
+        assert repo.tip("A") == old["A"]
+        assert repo.tip("P") == old["A"]

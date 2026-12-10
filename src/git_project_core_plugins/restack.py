@@ -209,6 +209,23 @@ def _update_refs_tip(cwd, ref, before):
     return new
 
 
+def _update_refs_befores(worktree):
+    """Return the tip that the rebase in worktree requires each ref it
+    will update to be at, read from its rebase-merge/update-refs.
+
+    """
+    path = _git_paths(worktree, ["rebase-merge/update-refs"])[
+        "rebase-merge/update-refs"
+    ]
+    text = _read(path)
+    if not text:
+        return {}
+    # Three lines per ref: the ref, its tip when the todo list was made
+    # and the tip the rebase will write.
+    lines = text.split("\n")
+    return dict(zip(lines[::3], lines[1::3], strict=False))
+
+
 def _symbolic_head(cwd):
     proc = _git(cwd, "symbolic-ref", "-q", "HEAD", check=False)
     return proc.stdout.strip() if proc.returncode == 0 else None
@@ -1243,6 +1260,27 @@ class _Restack:
                     self.save(state)
                     self.rebase(state, m, self.rebase_args(state, m, np, up))
                 elif op == "ours" and tip == "snapshot":
+                    # git writes the passengers it listed only as the rebase
+                    # ends, and refuses one that is no longer where it
+                    # recorded it when the todo list was made, which
+                    # strands the rebase with nothing left to run. It never
+                    # writes the rest, so they may stay wherever
+                    # check_before_rebase accepted them.
+                    tips = {}
+                    if state.get("interactive") is True:
+                        tips = self.carried_tips(state, m)
+                    self.check_passengers(
+                        state,
+                        m,
+                        tips,
+                        f"cannot resume the rebase of {_short(m['ref'])}:",
+                        then=(
+                            f"run `{self.prog} restack --continue` (or "
+                            f"`--skip`) to resume, or `{self.prog} restack "
+                            f"--abort`"
+                        ),
+                        expected=_update_refs_befores(m["worktree"]),
+                    )
                     action = "--skip" if skip else "--continue"
                     skip = False
                     self.rebase(state, m, ["rebase", action])
@@ -1401,24 +1439,62 @@ class _Restack:
             f"cannot record the rebase of {_short(m['ref'])}:",
         )
 
-    def check_passengers(self, state, m, tips, heading):
+    def check_passengers(
+        self, state, m, tips, heading, then=None, expected=None
+    ):
         """Stop, under heading, when a passenger of m is at neither its
-        snapshot tip nor its tip in tips.
+        snapshot tip nor its tip in tips. A passenger in expected must be
+        at its tip there instead. then names the command to run after
+        fixing a passenger, by default `restack --abort`. A passenger
+        whose expected tip is not its snapshot gets its own commands.
 
         """
         snapshot = {b["ref"]: b["tip"] for b in state["branches"]}
         records = _worktrees(self.cwd)
         held = {r["branch"]: r["worktree"] for r in records if "branch" in r}
         named = _named_by_operations(records)
-        then = f"run `{self.prog} restack --abort`"
+        if then is None:
+            then = f"run `{self.prog} restack --abort`"
+        expected = expected or {}
         problems = []
         for p in m["carries"]:
             tip = _rev(self.cwd, p)
+            if p in expected:
+                accepted = (expected[p],)
+            else:
+                accepted = (snapshot[p], tips.get(p))
             # A deleted passenger with no proven tip matches tips.get(p).
-            if tip is None or tip not in (snapshot[p], tips.get(p)):
+            if tip is not None and tip in accepted:
+                continue
+            if p in expected and expected[p] != snapshot[p]:
+                # The rebase writes p only from expected[p], and --abort
+                # only from its snapshot, so no tip supports both.
+                if tip == snapshot[p]:
+                    name = _short(p)
+                    problems.append(
+                        f"{name}: at its snapshot {snapshot[p]}, but the "
+                        f"rebase updates it only from {expected[p]}, so the "
+                        f"rebase cannot finish. Run `{self.prog} restack "
+                        f"--abort`, or put {name} at {expected[p]} and run "
+                        f"`{self.prog} restack --continue` (or `--skip`):\n"
+                        f"      git update-ref {shlex.quote(p)} "
+                        f"{expected[p]} {snapshot[p]}"
+                    )
+                    continue
                 problems.append(
-                    self.unrecorded(p, tip, snapshot[p], held, named, then)
+                    self.unrecorded(
+                        p,
+                        tip,
+                        snapshot[p],
+                        held,
+                        named,
+                        f"run `{self.prog} restack --abort`",
+                    )
                 )
+                continue
+            problems.append(
+                self.unrecorded(p, tip, snapshot[p], held, named, then)
+            )
         if problems:
             raise _StopError(
                 EXIT_FAILED,
@@ -1504,6 +1580,11 @@ class _Restack:
             + "".join(f"      {c}\n" for c in [*anchors, back])
             + f"  To keep {tip} on {name}, run this after the --abort:\n"
             f"      {keep}"
+            + (
+                f"\n  If you resume instead, {tip} stays under {aref}."
+                if "--continue" in then
+                else ""
+            )
         )
 
     def report_stop(self, state, m):
