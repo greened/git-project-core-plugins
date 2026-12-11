@@ -87,6 +87,8 @@ _WORKTREE_RM = ("worktree", "rm")
 _BRANCH_PRUNE = ("branch", "prune")
 _RUN = ("run",)
 _RESTACK = ("restack",)
+# multirepo refuses a restack with restack's own refusal status.
+_RESTACK_REFUSED = 2
 
 # The options multirepo passes to worktree add and rm itself.
 _RESERVED = ("--check", "--multirepo")
@@ -684,15 +686,6 @@ def _refuse_reserved(args):
                 )
 
 
-def _restack_refusal(message):
-    """Print message as main prints an error, and return restack's refusal
-    status, since main would exit 255.
-
-    """
-    print(GitProjectError(message).message)
-    return 2
-
-
 def _onto_problem(onto):
     """Return why multirepo refuses onto, or None. It must be a ref name,
     as ``git check-ref-format --allow-onelevel`` accepts, that is not 4 to
@@ -717,16 +710,18 @@ def _onto_problem(onto):
 
 def _restack_args(clargs, args):
     """Return the top branch restack args name, whether they hold
-    --dry-run and their --onto, or the refusal status.
+    --dry-run and their --onto. Raise GitProjectError with
+    _RESTACK_REFUSED if multirepo refuses them.
 
     """
     if clargs.jobs is not None:
-        return _restack_refusal("-j cannot be used with restack")
+        raise GitProjectError(
+            "-j cannot be used with restack", _RESTACK_REFUSED
+        )
     try:
         _refuse_reserved(args)
     except GitProjectError as error:
-        print(error.message)
-        return 2
+        raise GitProjectError(str(error), _RESTACK_REFUSED) from None
     parsed = clargs.restack_parser.parser.parse_args(args)
     refused = [
         option
@@ -739,24 +734,29 @@ def _restack_args(clargs, args):
         if value
     ]
     if refused:
-        return _restack_refusal(
+        raise GitProjectError(
             f"multirepo cannot pass {', '.join(refused)} to restack. Resume "
             f"with restack --continue in the member that stopped, then run "
-            f"the same multirepo command again"
+            f"the same multirepo command again",
+            _RESTACK_REFUSED,
         )
     if parsed.interactive:
-        return _restack_refusal(
+        raise GitProjectError(
             "multirepo cannot pass --interactive to restack. Run restack "
-            "--interactive in each member's top worktree instead"
+            "--interactive in each member's top worktree instead",
+            _RESTACK_REFUSED,
         )
     if parsed.onto:
         problem = _onto_problem(parsed.onto)
         if problem:
-            return _restack_refusal(f"multirepo refuses {problem}")
+            raise GitProjectError(
+                f"multirepo refuses {problem}", _RESTACK_REFUSED
+            )
     if not parsed.branch:
-        return _restack_refusal(
+        raise GitProjectError(
             "multirepo restack needs the top <branch>, since each member "
-            "runs in its umbrella"
+            "runs in its umbrella",
+            _RESTACK_REFUSED,
         )
     branch = parsed.branch
     ref = (
@@ -1003,10 +1003,7 @@ def command_multirepo(git, gitproject, project, clargs):
     if is_add or is_rm:
         _refuse_reserved(args)
     if is_restack:
-        restack = _restack_args(clargs, args)
-        if isinstance(restack, int):
-            return restack
-        restack_ref, dry_run, onto = restack
+        restack_ref, dry_run, onto = _restack_args(clargs, args)
 
     if clargs.jobs is not None:
         if prefix == _RUN:
@@ -1036,8 +1033,9 @@ def command_multirepo(git, gitproject, project, clargs):
             skipped.append((r.member.name, "(no branch)"))
         active = [r for r in active if r not in lacking]
         if not active:
-            return _restack_refusal(
-                f"No member of set {clargs.set} has {restack_ref}"
+            raise GitProjectError(
+                f"No member of set {clargs.set} has {restack_ref}",
+                _RESTACK_REFUSED,
             )
 
     add_args = None
@@ -1082,9 +1080,10 @@ def command_multirepo(git, gitproject, project, clargs):
             for name, problem in problems.items():
                 print(f"== {name}")
                 print(problem)
-            return _restack_refusal(
+            raise GitProjectError(
                 f"--onto failed in {len(problems)} of {len(active)} "
-                f"members, so nothing ran"
+                f"members, so nothing ran",
+                _RESTACK_REFUSED,
             )
 
     injected = ["--multirepo", clargs.set] if is_add or is_rm else []
@@ -1127,7 +1126,7 @@ def command_multirepo(git, gitproject, project, clargs):
                         f"{len(checks)} members, so nothing ran"
                     )
                     if is_restack:
-                        return _restack_refusal(message)
+                        raise GitProjectError(message, _RESTACK_REFUSED)
                     raise GitProjectError(message)
 
             _run(

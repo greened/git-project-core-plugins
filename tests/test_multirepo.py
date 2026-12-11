@@ -2115,6 +2115,10 @@ def test_multirepo_restack_needs_a_member_with_the_branch(mr):
     result = mr.run("multirepo", "tools", "restack", "top")
 
     assert result.returncode == 2, result.stdout + result.stderr
+    assert (
+        "git-project: No member of set tools has refs/heads/top\n"
+        in result.stdout
+    )
 
 
 def _third_member(mr):
