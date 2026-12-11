@@ -2983,23 +2983,81 @@ def test_prune_removes_old_sessions(repo):
     assert f"{recent}.json" in names
 
 
-def test_interactive_continue_twice_after_a_stop_finished_by_hand(
+def test_interactive_continue_after_a_stop_finished_by_hand_does_not_rebase(
     repo, monkeypatch
 ):
     path, old = _interactive_edit_stop(repo, monkeypatch)
     repo.git("rebase", "--continue", cwd=path)
+    assert repo.tip("A") == old["A"]
     assert repo.tip("P") == repo.tip("main")
-    # P now sits at the new parent, so the next todo list leaves it out.
-    assert repo.run("--continue", cwd=path).returncode == 3
-    rebase = repo.path / ".git/worktrees/wt-A/rebase-merge"
-    assert rebase.is_dir()
-    assert not (rebase / "update-refs").exists()
 
     result = repo.run("--continue", cwd=path)
 
     assert result.returncode == 0, _output(result)
+    assert "A: already on its new parent" in result.stdout
+    assert "git rebase" not in result.stdout
     assert repo.tip("A") == old["A"]
     assert repo.tip("P") == repo.tip("main")
+
+
+def test_interactive_emptied_todo_list_of_a_mover_in_place(repo, monkeypatch):
+    paths = _linear(repo)
+    assert repo.run(cwd=paths.C).returncode == 0
+    old = {name: repo.tip(name) for name in "ABC"}
+    editor = repo.base / "empty"
+    editor.write_text('#!/bin/sh\n: > "$1"\n')
+    editor.chmod(0o755)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", str(editor))
+
+    result = repo.run("-i", cwd=paths.C)
+
+    assert result.returncode == 3, _output(result)
+    assert "--continue` to record it where it is" in result.stderr
+    noop, log = _sequence_editor(repo)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", noop)
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert "A: already on its new parent" in result.stdout
+    assert log.read_text().split("\n")[:-1] == ["B: b.txt", "C: c.txt"]
+    assert {name: repo.tip(name) for name in old} == old
+
+
+def test_interactive_continue_after_a_stop_aborted_by_hand_records(
+    repo, monkeypatch
+):
+    path, old = _interactive_edit_stop(repo, monkeypatch)
+    repo.git("rebase", "--abort", cwd=path)
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 0, _output(result)
+    assert "A: already on its new parent" in result.stdout
+    assert {name: repo.tip(name) for name in old} == old
+
+
+def test_interactive_exec_stop_aborted_by_hand_runs_again(repo, monkeypatch):
+    paths = _linear(repo)
+    assert repo.run(cwd=paths.C).returncode == 0
+    noop, log = _sequence_editor(repo)
+    monkeypatch.setenv("GIT_SEQUENCE_EDITOR", noop)
+    marker = repo.base / "pass"
+    result = repo.run("-i", "--exec", f"test -e {marker}", cwd=paths.C)
+    assert result.returncode == 3, _output(result)
+    repo.git("rebase", "--abort", cwd=paths.A)
+    marker.touch()
+
+    result = repo.run("--continue", cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert "already on its new parent" not in result.stdout
+    assert log.read_text().split("\n")[:-1] == [
+        "A: a.txt",
+        "A: a.txt",
+        "B: b.txt",
+        "C: c.txt",
+    ]
 
 
 def test_interactive_resume_stops_on_a_listed_passenger_with_a_rebase_reflog(
@@ -3066,7 +3124,19 @@ open(sys.argv[1], "w").write(text)
     assert repo.run("-i", cwd=path).returncode == 3
     repo.git("rebase", "--continue", cwd=path)
     assert repo.tip("P") == old["A"]
-    assert repo.run("--continue", cwd=path).returncode == 3
+    # The user starts the same rebase again, and it stops at the edit.
+    started = repo.git(
+        "rebase",
+        "--merge",
+        "--interactive",
+        "--update-refs",
+        "--onto",
+        "main",
+        "main",
+        cwd=path,
+        check=False,
+    )
+    assert started.returncode == 0, started.stderr
     update_refs = repo.path / ".git/worktrees/wt-A/rebase-merge/update-refs"
     assert update_refs.read_text().split("\n")[:2] == [
         "refs/heads/P",

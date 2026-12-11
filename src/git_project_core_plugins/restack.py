@@ -1201,6 +1201,18 @@ class _Restack:
             return "moved"
         return "stray"
 
+    def in_place(self, state, m, np):
+        """Return whether a rebasing m left at its snapshot tip is recorded
+        there rather than rebased again.
+
+        """
+        return (
+            state.get("interactive") is True
+            and state["exec"] is None
+            and not state["autosquash"]
+            and _is_ancestor(self.cwd, np, m["tip"])
+        )
+
     def row_stop(self, m, op, tip):
         return _StopError(
             EXIT_FAILED,
@@ -1284,6 +1296,20 @@ class _Restack:
                     action = "--skip" if skip else "--continue"
                     skip = False
                     self.rebase(state, m, ["rebase", action])
+                elif (
+                    op == "none"
+                    and tip == "snapshot"
+                    and self.in_place(state, m, np)
+                ):
+                    # An interactive rebase onto np fast-forwards each
+                    # unchanged pick, so one finished by hand can leave m at
+                    # its snapshot tip. So can an aborted or emptied one,
+                    # which this records too, since rebasing again would
+                    # reopen the todo list. A rebase that runs --exec or
+                    # --autosquash is not done until git finishes it.
+                    print(f"{_short(m['ref'])}: already on its new parent")
+                    self.check_carried(state, m)
+                    self.record_move(state, m)
                 elif op == "none" and tip == "snapshot":
                     self.check_before_rebase(state, m)
                     self.rebase(state, m, self.rebase_args(state, m, np, up))
@@ -1341,13 +1367,16 @@ class _Restack:
             and op == "none"
             and _rev(self.cwd, m["ref"]) == m["tip"]
         ):
+            again = "rebase it again"
+            if self.in_place(state, m, m["new_parent"]):
+                again = "record it where it is, on its new parent"
             raise _StopError(
                 EXIT_CONFLICT,
                 f"{_short(m['ref'])}: git rebase exited with status {rc} "
                 f"and left {_short(m['ref'])} where it was, as when the "
                 f"todo list is emptied or the editor fails. Run "
                 f"`{self.prog} restack "
-                f"--continue` to rebase it again, or `{self.prog} restack "
+                f"--continue` to {again}, or `{self.prog} restack "
                 f"--abort` to restore every branch",
             )
         raise _StopError(
