@@ -1110,23 +1110,6 @@ def _git_or_none(*args):
         return None
 
 
-def _parse_worktree_list(output):
-    """Parse ``git worktree list --porcelain -z``, one dict per worktree."""
-    records = []
-    record: dict[str, str] = {}
-    for item in output.split("\0"):
-        if not item:
-            if record:
-                records.append(record)
-            record = {}
-            continue
-        key, _, value = item.partition(" ")
-        record[key] = value
-    if record:
-        records.append(record)
-    return records
-
-
 def _status(path):
     """Return the porcelain status of the worktree at path, or None when git
     fails. The precheck and verify share it, so both agree on clean.
@@ -1159,20 +1142,20 @@ def _status_paths(status):
     return paths
 
 
-def _check_worktree(plan, path, record, top, inside_top=False):
+def _check_worktree(plan, path, entry, top, inside_top=False):
     """Add a refusal for each reason the worktree at path cannot migrate. With
     inside_top, the worktree stays where it is and must be inside top.
 
     """
     refusals = plan.refusals
-    if "locked" in record:
+    if entry.locked:
         refusals.append(f"{path} is locked")
-    if "prunable" in record:
+    if entry.prunable:
         refusals.append(f"{path} is prunable")
     if not path.is_dir():
         refusals.append(f"{path} is missing")
         return
-    if "branch" not in record:
+    if entry.refname is None:
         refusals.append(f"{path} has a detached HEAD")
 
     status = _status(path)
@@ -1263,18 +1246,16 @@ def _plan_bare_at_root(git, project, plan, gitdir_args):
     """
     top = plan.top
     store_old = plan.store_old
-    records = _parse_worktree_list(
-        _git(*gitdir_args, "worktree", "list", "--porcelain", "-z")
-    )
+    listed = git.get_worktree_entries()
     # git lists a bare store named .git as its parent directory.
     if (
-        not records
-        or Path(records[0]["worktree"]).resolve() not in (store_old, top)
-        or "bare" not in records[0]
+        not listed
+        or listed[0].path not in (store_old, top)
+        or not listed[0].bare
     ):
         plan.refusals.append(f"{store_old} is not listed as bare")
         return
-    if len(records) == 1:
+    if len(listed) == 1:
         plan.refusals.append(f"{store_old} has no worktrees")
         return
     # A store with core.bare set by hand can still have a checkout in top,
@@ -1283,7 +1264,7 @@ def _plan_bare_at_root(git, project, plan, gitdir_args):
         plan.refusals.append(f"{store_old} has an index")
     # Walk each directory from top down to each worktree. Anything there
     # that is not a dotfile or on the way to a worktree could be a checkout.
-    paths = {Path(record["worktree"]).resolve() for record in records[1:]}
+    paths = {entry.path for entry in listed[1:]}
     on_path = set()
     for path in paths:
         if path.is_relative_to(top) and not path.is_relative_to(store_old):
@@ -1302,14 +1283,14 @@ def _plan_bare_at_root(git, project, plan, gitdir_args):
                 plan.refusals.append(f"{directory / entry} is not a worktree")
 
     admin_root = store_old / "worktrees"
-    for record in records[1:]:
-        path = Path(record["worktree"]).resolve()
+    for entry in listed[1:]:
+        path = entry.path
         # The rename would carry it into the new store.
         if path.is_relative_to(store_old):
             plan.refusals.append(f"{path} is inside {store_old}")
             continue
-        _check_worktree(plan, path, record, top, inside_top=True)
-        branch = git.refname_to_branch_name(record.get("branch", ""))
+        _check_worktree(plan, path, entry, top, inside_top=True)
+        branch = git.refname_to_branch_name(entry.refname or "")
         plan.linked.append(_MigrateWorktree(path, path, branch, path.name))
 
         gitdir = _git_or_none(
@@ -1521,14 +1502,12 @@ def _plan_migration(git, project):
         _plan_unpushed_and_hook(plan, ns, gitdir_args, main_branch)
         return plan
 
-    records = _parse_worktree_list(
-        _git("-C", str(top), "worktree", "list", "--porcelain", "-z")
-    )
-    if not records or Path(records[0]["worktree"]).resolve() != top:
+    entries = git.get_worktree_entries()
+    if not entries or entries[0].path != top:
         plan.refusals.append(f"{top} is not the main worktree")
         return plan
-    for record in records:
-        _check_worktree(plan, Path(record["worktree"]).resolve(), record, top)
+    for entry in entries:
+        _check_worktree(plan, entry.path, entry, top)
 
     ns = project.get_section()
 
@@ -1538,7 +1517,7 @@ def _plan_migration(git, project):
         return plan
     _plan_unpushed_and_hook(plan, ns, gitdir_args, main_branch)
 
-    main_ref = records[0].get("branch")
+    main_ref = entries[0].refname
     if main_ref is not None and main_ref != f"refs/heads/{main_branch}":
         plan.refusals.append(
             f"main clone has {git.refname_to_branch_name(main_ref)} "
@@ -1551,9 +1530,9 @@ def _plan_migration(git, project):
 
     worktrees = [(top, main_branch, flat_worktree_name(main_branch))]
     prefix = f"{top.name}-"
-    for record in records[1:]:
-        path = Path(record["worktree"]).resolve()
-        branch = git.refname_to_branch_name(record.get("branch", ""))
+    for entry in entries[1:]:
+        path = entry.path
+        branch = git.refname_to_branch_name(entry.refname or "")
         if path.name.startswith(prefix) and len(path.name) > len(prefix):
             dirname = path.name[len(prefix) :]
         else:
@@ -1818,7 +1797,7 @@ def _worktree_record(worktree):
 _DIRTY_PATHS_SHOWN = 10
 
 
-def _verify(plan, worktrees):
+def _verify(git, plan, worktrees):
     """Raise GitProjectError unless the migrated layout matches the plan."""
     store = str(plan.store_new)
     problems = []
@@ -1829,13 +1808,7 @@ def _verify(plan, worktrees):
     if bare is None or bare.strip() != "true":
         problems.append(f"{store} is not bare")
 
-    records = _parse_worktree_list(
-        _git("--git-dir", store, "worktree", "list", "--porcelain", "-z")
-    )
-    found = {
-        Path(record["worktree"]).resolve(): record.get("branch")
-        for record in records
-    }
+    found = {e.path: e.refname for e in git.get_worktree_entries()}
     expected: dict[Path, str | None] = {plan.store_new: None}
     for worktree in worktrees:
         expected[worktree.new] = f"refs/heads/{worktree.branch}"
@@ -2028,7 +2001,7 @@ def _apply(plan, main, git, project):
 
         step = "verify"
         start(step)
-        _verify(plan, worktrees)
+        _verify(git, plan, worktrees)
         manifest["complete"] = True
         done(step)
     except BaseException as exception:
@@ -2143,7 +2116,7 @@ def _apply_bare_at_root(plan, git):
 
         step = "verify"
         start(step)
-        _verify(plan, plan.linked)
+        _verify(git, plan, plan.linked)
         manifest["complete"] = True
         done(step)
     except BaseException as exception:

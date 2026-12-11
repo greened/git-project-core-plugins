@@ -38,6 +38,7 @@ git-project restack --check [<selection options>] [<branch>]
 
 """
 
+import contextlib
 import datetime
 import fcntl
 import json
@@ -55,7 +56,6 @@ from git_project_core_plugins.common import (
     _refuse_redirect_vars,
     add_plugin_version_argument,
 )
-from git_project_core_plugins.worktree import _parse_worktree_list
 
 EXIT_OK = 0
 EXIT_DIFFERS = 1
@@ -115,6 +115,15 @@ class _StopError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+@contextlib.contextmanager
+def _as_failure():
+    """Turn a GitProjectError raised inside into a stop with EXIT_FAILED."""
+    try:
+        yield
+    except GitProjectError as error:
+        raise _StopError(EXIT_FAILED, str(error)) from None
 
 
 def _refused(problems):
@@ -235,10 +244,12 @@ def _ref_format_ok(cwd, ref):
     return _git(cwd, "check-ref-format", ref, check=False).returncode == 0
 
 
-def _worktrees(cwd):
-    return _parse_worktree_list(
-        _out(cwd, "worktree", "list", "--porcelain", "-z")
-    )
+def _worktrees(git):
+    with _as_failure():
+        try:
+            return git.get_worktree_entries()
+        except OSError as error:
+            raise _StopError(EXIT_FAILED, str(error)) from None
 
 
 def _git_paths(worktree, names):
@@ -302,12 +313,12 @@ def _operation(worktree, ref):
     return "other"
 
 
-def _named_by_operations(records):
+def _named_by_operations(entries):
     """Return the branch refs that an operation in some worktree names."""
     named = set()
-    for record in records:
-        path = record.get("worktree")
-        if not path or "bare" in record or not os.path.isdir(path):
+    for entry in entries:
+        path = str(entry.path)
+        if entry.bare or not os.path.isdir(path):
             continue
         paths = _git_paths(
             path,
@@ -570,9 +581,9 @@ class _Restack:
                 and _ref_format_ok(self.cwd, b["ref"])
             ]
             by_ref = {b["ref"]: b for b in branches}
-            records = _worktrees(self.cwd)
-            held = {r.get("branch") for r in records}
-            held |= _named_by_operations(records)
+            entries = _worktrees(self.git)
+            held = {r.refname for r in entries}
+            held |= _named_by_operations(entries)
             lines, left = [], []
             for b in branches:
                 ref = b["ref"]
@@ -1049,11 +1060,7 @@ class _Restack:
         if len(set(map(str, refs))) != len(refs):
             problems.append("a branch is listed twice")
         known = set(refs)
-        paths = {
-            os.path.realpath(r["worktree"])
-            for r in _worktrees(self.cwd)
-            if "worktree" in r
-        }
+        paths = {str(r.path) for r in _worktrees(self.git)}
         common = {"ref", "kind", "tip", "parent"}
         mover_keys = common | {
             "worktree",
@@ -1410,9 +1417,9 @@ class _Restack:
                 EXIT_FAILED, f"{name} does not sit on {np} after the rebase"
             )
         held = {
-            r["branch"]: r["worktree"]
-            for r in _worktrees(self.cwd)
-            if "branch" in r
+            r.refname: str(r.path)
+            for r in _worktrees(self.git)
+            if r.refname is not None
         }
         for p in m["carries"]:
             if _is_ancestor(self.cwd, p, m["ref"]) and _is_ancestor(
@@ -1479,9 +1486,11 @@ class _Restack:
 
         """
         snapshot = {b["ref"]: b["tip"] for b in state["branches"]}
-        records = _worktrees(self.cwd)
-        held = {r["branch"]: r["worktree"] for r in records if "branch" in r}
-        named = _named_by_operations(records)
+        entries = _worktrees(self.git)
+        held = {
+            r.refname: str(r.path) for r in entries if r.refname is not None
+        }
+        named = _named_by_operations(entries)
         if then is None:
             then = f"run `{self.prog} restack --abort`"
         expected = expected or {}
@@ -1910,9 +1919,11 @@ class _Restack:
                 EXIT_FAILED, "\n  ".join(["cannot abort:", *problems])
             )
 
-        records = _worktrees(self.cwd)
-        held = {r["branch"]: r["worktree"] for r in records if "branch" in r}
-        named = _named_by_operations(records)
+        entries = _worktrees(self.git)
+        held = {
+            r.refname: str(r.path) for r in entries if r.refname is not None
+        }
+        named = _named_by_operations(entries)
         alone = set()
         for m in movers:
             in_place = m["status"] == _DONE and m["new_tip"] == m["tip"]
@@ -2273,12 +2284,11 @@ class _Discovery:
 
         self.rewritten(commits, not_rewritten, target_ref, problems)
 
-        records = _worktrees(cwd)
+        entries = _worktrees(self.r.git)
         held = {}
-        for record in records:
-            branch = record.get("branch")
-            if branch in stack:
-                held[branch] = record
+        for entry in entries:
+            if entry.refname in stack:
+                held[entry.refname] = entry
         branches = self.order(stack, drops, held)
         if problems:
             raise _refused(problems)
@@ -2287,7 +2297,7 @@ class _Discovery:
         if problems:
             raise _refused(problems)
         self.carry(branches, problems)
-        self.preflight(branches, held, records, problems)
+        self.preflight(branches, held, entries, problems)
         if a.autosquash:
             self.squashes(branches, problems)
         if problems:
@@ -2457,7 +2467,7 @@ class _Discovery:
             del b["_distance"]
             if b["kind"] == _MOVER:
                 b.update(
-                    worktree=held[b["ref"]]["worktree"],
+                    worktree=str(held[b["ref"]].path),
                     anchor=None,
                     carries=[],
                     status=_PENDING,
@@ -2544,19 +2554,19 @@ class _Discovery:
                     f"worktree"
                 )
 
-    def preflight(self, branches, held, records, problems):
+    def preflight(self, branches, held, entries, problems):
         if self.top not in held:
             problems.append(
                 f"no worktree has the top {_short(self.top)} checked out"
             )
-        for ref, record in held.items():
-            path = record["worktree"]
-            if "prunable" in record:
+        for ref, entry in held.items():
+            path = str(entry.path)
+            if entry.prunable:
                 problems.append(f"{_short(ref)}: {path} is prunable")
             elif not os.path.isdir(path):
                 problems.append(f"{_short(ref)}: {path} is missing")
         stack = {b["ref"] for b in branches}
-        for ref in sorted(_named_by_operations(records) & stack):
+        for ref in sorted(_named_by_operations(entries) & stack):
             problems.append(
                 f"{_short(ref)} is being rebased or bisected in a worktree"
             )
@@ -2565,7 +2575,7 @@ class _Discovery:
                 continue
             path = b["worktree"]
             name = _short(b["ref"])
-            if "prunable" in held[b["ref"]] or not os.path.isdir(path):
+            if held[b["ref"]].prunable or not os.path.isdir(path):
                 continue
             if _symbolic_head(path) != b["ref"]:
                 problems.append(f"{name}: {path} has another HEAD")

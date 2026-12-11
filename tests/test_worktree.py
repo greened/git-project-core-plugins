@@ -3336,10 +3336,10 @@ def test_worktree_migrate_verify_names_dirty_paths(
     names = [f"stray{i:02}" for i in range(12)]
 
     # Dirty main after the precheck, as a stray editor file would.
-    def dirtying_verify(plan, worktrees):
+    def dirtying_verify(git, plan, worktrees):
         for name in names:
             (worktrees[0].new / name).write_text("stray\n")
-        return real_verify(plan, worktrees)
+        return real_verify(git, plan, worktrees)
 
     with monkeypatch.context() as patch:
         patch.setattr(worktree_module, "_verify", dirtying_verify)
