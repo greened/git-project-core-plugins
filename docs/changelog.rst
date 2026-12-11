@@ -31,6 +31,18 @@ ChangeLog
 `Unreleased`_
 -------------
 
+`0.1.8`_ - 2026-12-11
+---------------------
+Changed
+.......
+- core-plugins needs git-project 0.1.6 or later.
+
+Fixed
+.....
+- ``restack --continue`` no longer reruns an interactive rebase that was finished by hand and left its mover where it was. Under ``--interactive``, restack rebases a mover that already sits on its new parent, and git keeps every unchanged commit. When that rebase stopped at an edit and was finished with ``git rebase --continue``, ``restack --continue`` started it again and reopened the todo list, so an edit in it stopped the session each time. ``--continue`` now records such a mover where it is. An aborted or emptied interactive rebase of that mover is recorded the same way, and you can run ``restack -i`` again to edit it. With ``--exec`` or ``--autosquash``, ``--continue`` still runs the rebase again.
+- ``restack --continue`` no longer starts a mover's rebase while one of its passengers is moved by hand. Before, the rebase could carry a passenger moved onto a commit in the mover's range and record its new tip as restack's, so a later ``--abort`` discarded the move. This could happen to a mover whose turn came after a stop, to a rebase aborted by hand and to an interactive rebase whose todo list was emptied. ``--continue`` now refuses such a passenger and prints the same recovery commands that ``--abort`` prints for one. ``--continue`` still accepts a passenger that an interactive rebase finished by hand moved, when git's reflog shows that rebase moved it.
+- ``restack --continue`` and ``restack --skip`` no longer resume a stopped rebase after one of the mover's passengers has been moved by hand. git refused to write such a passenger as the rebase ended and left the rebase in progress with nothing left to run, so neither ``--continue`` nor ``--abort`` could finish. They now refuse the passenger before git runs and print the commands that put it back so the rebase can resume or abort.
+
 `0.1.7`_ - 2026-12-10
 ---------------------
 Added
@@ -351,7 +363,8 @@ Fixed
   404. Issues named ``unknown/greened``, a leftover from hatch's project
   template, and Documentation misspelled the package name.
 
-.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.1.7...HEAD
+.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.1.8...HEAD
+.. _0.1.8: https://github.com/greened/git-project-core-plugins/compare/v0.1.7...v0.1.8
 .. _0.1.7: https://github.com/greened/git-project-core-plugins/compare/v0.1.6...v0.1.7
 .. _0.1.6: https://github.com/greened/git-project-core-plugins/compare/v0.1.5...v0.1.6
 .. _0.1.5: https://github.com/greened/git-project-core-plugins/compare/v0.1.4...v0.1.5
