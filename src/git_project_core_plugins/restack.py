@@ -1351,7 +1351,8 @@ class _Restack:
     def rebase(self, state, m, args):
         """Run git rebase in m's worktree, then record the move or stop."""
         print(f"{_short(m['ref'])}: git {' '.join(args)}", flush=True)
-        rc = _run_attached(m["worktree"], ["git", *args])
+        with _as_failure():
+            rc = self.git.run_git(args, cwd=m["worktree"], attach=True)
         op = _operation(self.git, m["worktree"], m["ref"])
         if rc == 0 and op == "none":
             self.record_move(state, m)
@@ -2164,17 +2165,11 @@ class _Discovery:
                 )
                 fork = None
         else:
-            proc = _git(
-                cwd,
-                "merge-base",
-                "--fork-point",
-                target_ref or target_oid,
-                top,
-                check=False,
-            )
-            fork, how = proc.stdout.strip() or None, "fork-point"
-            if proc.returncode != 0:
-                fork = None
+            fork, how = None, "fork-point"
+            # fork_point rejects a commit id, which has no reflog to search.
+            if target_ref is not None:
+                with _as_failure():
+                    fork = self.r.git.fork_point(target_ref, top)
             if fork is None and target_ref and target_ref.startswith(_HEADS):
                 problems.append(
                     f"the fork point of {_short(top)} from {target_text} is "

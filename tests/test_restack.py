@@ -2651,6 +2651,15 @@ def test_local_target_without_fork_point_needs_upstream(repo):
     assert repo.log("A", "base") == ["A: a.txt"]
 
 
+def test_oid_target_uses_merge_base(repo):
+    paths = _linear(repo)
+
+    result = repo.run("--target", repo.tip("A"), cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert "found by merge-base" in result.stdout
+
+
 def test_local_main_reset_after_holding_a_stack_commit(repo):
     repo.commit("a.txt", "a.txt\n", "A: a.txt")
     repo.git("branch", "A")
