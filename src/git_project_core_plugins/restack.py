@@ -52,7 +52,6 @@ from pathlib import Path
 from git_project import GitProjectError, Plugin, add_top_level_command
 
 from git_project_core_plugins.common import (
-    _IN_PROGRESS,
     _refuse_redirect_vars,
     add_plugin_version_argument,
 )
@@ -297,42 +296,36 @@ def _reflog_head(cwd, worktree):
     return None
 
 
-def _operation(worktree, ref):
+def _operation(git, worktree, ref):
     """Return "ours" when worktree is rebasing ref, "none" when no
     operation is under way there and "other" otherwise.
 
     """
-    paths = _git_paths(worktree, _IN_PROGRESS)
-    present = [name for name, path in paths.items() if os.path.lexists(path)]
-    if not present:
-        return "none"
-    if "rebase-merge" in present:
-        head = _read(os.path.join(paths["rebase-merge"], "head-name"))
-        if head == ref:
+    with _as_failure():
+        ops = git.get_operations_in_progress(worktree)
+        if not ops:
+            return "none"
+        # restack rebases with --merge, so a rebase-apply of ref is the
+        # user's.
+        if "rebase-merge" in ops and git.get_rebase_head_name(worktree) == ref:
             return "ours"
     return "other"
 
 
-def _named_by_operations(entries):
+def _named_by_operations(git, entries):
     """Return the branch refs that an operation in some worktree names."""
     named = set()
     for entry in entries:
         path = str(entry.path)
         if entry.bare or not os.path.isdir(path):
             continue
-        paths = _git_paths(
-            path,
-            [
-                "rebase-merge/head-name",
-                "rebase-apply/head-name",
-                "BISECT_START",
-            ],
-        )
-        for name, file in paths.items():
-            text = _read(file)
-            if not text:
-                continue
-            if name == "BISECT_START" and not text.startswith(_HEADS):
+        with _as_failure():
+            head = git.get_rebase_head_name(path)
+        if head is not None:
+            named.add(head)
+        text = _read(_git_paths(path, ["BISECT_START"])["BISECT_START"])
+        if text:
+            if not text.startswith(_HEADS):
                 text = _HEADS + text
             named.add(text)
     return named
@@ -583,7 +576,7 @@ class _Restack:
             by_ref = {b["ref"]: b for b in branches}
             entries = _worktrees(self.git)
             held = {r.refname for r in entries}
-            held |= _named_by_operations(entries)
+            held |= _named_by_operations(self.git, entries)
             lines, left = [], []
             for b in branches:
                 ref = b["ref"]
@@ -1232,7 +1225,7 @@ class _Restack:
         no_hook = self.clargs.no_hook
         for m in self.movers(state):
             while True:
-                op = _operation(m["worktree"], m["ref"])
+                op = _operation(self.git, m["worktree"], m["ref"])
                 if m["status"] == _DONE:
                     tip = _rev(self.cwd, m["ref"])
                     if op != "none" or tip != m["new_tip"]:
@@ -1359,7 +1352,7 @@ class _Restack:
         """Run git rebase in m's worktree, then record the move or stop."""
         print(f"{_short(m['ref'])}: git {' '.join(args)}", flush=True)
         rc = _run_attached(m["worktree"], ["git", *args])
-        op = _operation(m["worktree"], m["ref"])
+        op = _operation(self.git, m["worktree"], m["ref"])
         if rc == 0 and op == "none":
             self.record_move(state, m)
             return
@@ -1490,7 +1483,7 @@ class _Restack:
         held = {
             r.refname: str(r.path) for r in entries if r.refname is not None
         }
-        named = _named_by_operations(entries)
+        named = _named_by_operations(self.git, entries)
         if then is None:
             then = f"run `{self.prog} restack --abort`"
         expected = expected or {}
@@ -1863,7 +1856,7 @@ class _Restack:
             for m in self.movers(state):
                 if (
                     m["status"] == _REBASING
-                    and _operation(m["worktree"], m["ref"]) == "ours"
+                    and _operation(self.git, m["worktree"], m["ref"]) == "ours"
                     and _rev(self.cwd, m["ref"]) == m["tip"]
                 ):
                     found = True
@@ -1883,7 +1876,7 @@ class _Restack:
         for m in movers:
             if m["status"] != _REBASING:
                 continue
-            op = _operation(m["worktree"], m["ref"])
+            op = _operation(self.git, m["worktree"], m["ref"])
             if op == "none" and self.tip_class(m, m["new_parent"]) == "moved":
                 m["new_tip"] = _rev(self.cwd, m["ref"])
                 # Nothing recorded the end of the rebase, so only git's
@@ -1923,7 +1916,7 @@ class _Restack:
         held = {
             r.refname: str(r.path) for r in entries if r.refname is not None
         }
-        named = _named_by_operations(entries)
+        named = _named_by_operations(self.git, entries)
         alone = set()
         for m in movers:
             in_place = m["status"] == _DONE and m["new_tip"] == m["tip"]
@@ -1954,7 +1947,7 @@ class _Restack:
             tip = _rev(self.cwd, b["ref"])
             if b["kind"] == _MOVER:
                 wt = b["worktree"]
-                op = _operation(wt, b["ref"])
+                op = _operation(self.git, wt, b["ref"])
                 if tip == b["tip"] and op == "none":
                     continue
                 if (
@@ -1992,7 +1985,7 @@ class _Restack:
                 wt = held.get(b["ref"])
                 if wt is not None:
                     if (
-                        _operation(wt, b["ref"]) == "none"
+                        _operation(self.git, wt, b["ref"]) == "none"
                         and _symbolic_head(wt) == b["ref"]
                     ):
                         resets.append((b, wt, tip))
@@ -2566,7 +2559,7 @@ class _Discovery:
             elif not os.path.isdir(path):
                 problems.append(f"{_short(ref)}: {path} is missing")
         stack = {b["ref"] for b in branches}
-        for ref in sorted(_named_by_operations(entries) & stack):
+        for ref in sorted(_named_by_operations(self.r.git, entries) & stack):
             problems.append(
                 f"{_short(ref)} is being rebased or bisected in a worktree"
             )
@@ -2579,12 +2572,13 @@ class _Discovery:
                 continue
             if _symbolic_head(path) != b["ref"]:
                 problems.append(f"{name}: {path} has another HEAD")
-            for op, file in _git_paths(path, _IN_PROGRESS).items():
-                if os.path.lexists(file):
-                    problems.append(
-                        f"{name}: {path} has {op}, finish or abort that "
-                        f"operation first"
-                    )
+            with _as_failure():
+                ops = self.r.git.get_operations_in_progress(path)
+            for op in ops:
+                problems.append(
+                    f"{name}: {path} has {op}, finish or abort that "
+                    f"operation first"
+                )
             dirty = _out(path, "status", "--porcelain", "--untracked-files=no")
             if dirty:
                 problems.append(f"{name}: {path} has tracked changes")

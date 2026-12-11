@@ -1330,6 +1330,24 @@ def test_continue_after_a_rebase_aborted_by_hand_stops_on_a_user_update_refs(
     assert repo.tip("B") == old["B"]
 
 
+def test_continue_refuses_an_apply_rebase_of_the_mover(repo):
+    path = repo.branch("B", "main", [("main.txt", "B\n")])
+    repo.advance_main("main.txt", "main\nmore\n")
+    assert repo.run(cwd=path).returncode == 3
+    repo.git("rebase", "--abort", cwd=path)
+    gitdir = Path(repo.out("rev-parse", "--absolute-git-dir", cwd=path))
+    (gitdir / "rebase-apply").mkdir()
+    (gitdir / "rebase-apply" / "rebasing").write_text("")
+    (gitdir / "rebase-apply" / "head-name").write_text("refs/heads/B\n")
+    refs = repo.refs()
+
+    result = repo.run("--continue", cwd=path)
+
+    assert result.returncode == 4, _output(result)
+    assert "B: status rebasing, operation other" in result.stderr
+    assert repo.refs() == refs
+
+
 @pytest.mark.parametrize("command", ["--abort", "--continue"])
 def test_moved_passenger_an_operation_names_gets_no_command(repo, command):
     path, _old = _passenger_finished_by_hand(repo)
@@ -2470,6 +2488,17 @@ def _bisect(repo, paths):
     (gitdir / "BISECT_LOG").write_text("")
 
 
+def _apply_rebase_of_b(repo, paths):
+    gitdir = Path(repo.out("rev-parse", "--absolute-git-dir", cwd=paths.B))
+    (gitdir / "rebase-apply").mkdir()
+    (gitdir / "rebase-apply" / "head-name").write_text("refs/heads/B\n")
+
+
+def _bisect_start_of_b(repo, paths):
+    gitdir = Path(repo.out("rev-parse", "--absolute-git-dir", cwd=paths.B))
+    (gitdir / "BISECT_START").write_text("B\n")
+
+
 def _prunable(repo, paths):
     shutil.rmtree(paths.B)
 
@@ -2490,6 +2519,8 @@ def _bad_autosquash(repo, paths):
         (_merge, (), "merge commit"),
         (_sequencer, (), "has sequencer"),
         (_bisect, (), "has BISECT_LOG"),
+        (_apply_rebase_of_b, (), "B is being rebased or bisected"),
+        (_bisect_start_of_b, (), "B is being rebased or bisected"),
         (_prunable, (), "is prunable"),
         (_state, (), "a restack is in progress"),
         (None, ("--drop", "nosuch"), "--drop nosuch is not in the stack"),
