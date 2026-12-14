@@ -34,6 +34,7 @@ from types import SimpleNamespace
 
 import git_project
 import pytest
+from git_project import events
 
 import git_project_core_plugins.restack as restack
 
@@ -250,12 +251,20 @@ def _clargs(**kwargs):
     return SimpleNamespace(**values)
 
 
-def _in_process(monkeypatch, cwd, **kwargs):
+def _in_process(monkeypatch, cwd, subscribers=(), **kwargs):
+    """Run restack in this process. subscribers holds (event class,
+    callback) pairs to subscribe.
+
+    """
     monkeypatch.chdir(cwd)
     monkeypatch.setattr(sys, "argv", [EXE])
     git = git_project.Git()
     project = git_project.Project.get(git, "project", set_defaults=False)
-    return restack.command_restack(git, None, project, _clargs(**kwargs))
+    registry = events.Registry("project", str(cwd))
+    for event_class, callback in subscribers:
+        registry.add(event_class, callback, "test")
+    with events.active(registry):
+        return restack.command_restack(git, None, project, _clargs(**kwargs))
 
 
 # A linear stack
@@ -2449,6 +2458,122 @@ def test_hook_data_reaches_the_hook_as_data(repo):
     assert status == "0"
     for where in (repo.base, repo.path, path):
         assert not (where / "pwned").exists()
+
+
+def test_new_hook_key_wins_over_the_legacy_key(repo):
+    paths = _linear(repo)
+    log = repo.base / "hook.log"
+    repo.git("config", "project.restack.postmove", f"echo legacy >> {log}")
+    repo.git(
+        "config", "project.hook.restack.postmove.command", f"echo new >> {log}"
+    )
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert log.read_text().split() == ["new"] * 3
+
+
+def test_an_empty_legacy_key_masks_an_inherited_hook(repo, monkeypatch):
+    paths = _linear(repo)
+    log = repo.base / "hook.log"
+    user = repo.base / "user-config"
+    repo.git(
+        "config",
+        "--file",
+        str(user),
+        "project.restack.postmove",
+        f"echo inherited >> {log}",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(user))
+    repo.git("config", "project.restack.postmove", "")
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 0, _output(result)
+    assert not log.exists()
+
+
+def test_bad_hook_timeout_refuses_before_the_lock(repo):
+    paths = _linear(repo)
+    repo.git("config", "project.hook.restack.finish.timeout", "soon")
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "project.hook.restack.finish.timeout from " in result.stderr
+    assert not repo.state_dir.exists()
+
+
+def test_unparsable_hook_refuses_without_its_text(repo):
+    paths = _linear(repo)
+    repo.git("config", "project.restack.postmove", "echo 'secret")
+
+    result = repo.run(cwd=paths.C)
+
+    assert result.returncode == 2, _output(result)
+    assert "project.restack.postmove from " in result.stderr
+    assert "secret" not in _output(result)
+    assert not repo.state_dir.exists()
+
+
+def test_failing_subscriber_stops_and_continue_delivers_again(
+    repo, monkeypatch
+):
+    paths = _linear(repo)
+    moved = []
+    finished = []
+
+    def postmove(event):
+        moved.append(event.branch)
+        if moved == ["A"]:
+            raise RuntimeError("not yet")
+
+    subscribers = [
+        (restack.RestackPostmove, postmove),
+        (restack.RestackFinish, lambda event: finished.append(event.status)),
+    ]
+
+    assert _in_process(monkeypatch, paths.C, subscribers) == 4
+    assert repo.state()["branches"][0]["hook"] == "pending"
+    assert finished == []
+
+    resumed = _in_process(
+        monkeypatch, paths.C, subscribers, continue_=True, autosquash=None
+    )
+    assert resumed == 0
+    assert moved == ["A", "A", "B", "C"]
+    assert finished == [0]
+
+
+def test_no_hook_delivers_to_no_subscriber(repo, monkeypatch):
+    paths = _linear(repo)
+    calls = []
+    subscribers = [
+        (restack.RestackPostmove, calls.append),
+        (restack.RestackFinish, calls.append),
+    ]
+
+    assert _in_process(monkeypatch, paths.C, subscribers, no_hook=True) == 0
+    assert calls == []
+
+
+def test_skip_past_a_conflict_delivers_the_hooks(repo):
+    paths = _conflict_on_c(repo)
+    log = repo.base / "hook.log"
+    repo.git(
+        "config",
+        "project.restack.postmove",
+        f'echo "$GIT_PROJECT_RESTACK_BRANCH" >> {log}',
+    )
+    repo.git("config", "project.restack.finish", f"echo finish >> {log}")
+    assert repo.run(cwd=paths.C).returncode == 3
+    before = log.read_text().split()
+
+    result = repo.run("--skip", cwd=paths.C)
+
+    assert result.returncode == 1, _output(result)
+    assert log.read_text().split() == [*before, "C", "finish"]
 
 
 def test_ref_moved_before_its_rebase_stops(repo):

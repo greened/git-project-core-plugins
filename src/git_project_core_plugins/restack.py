@@ -39,6 +39,7 @@ git-project restack --check [<selection options>] [<branch>]
 """
 
 import contextlib
+import dataclasses
 import datetime
 import fcntl
 import json
@@ -49,7 +50,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-from git_project import GitProjectError, Plugin, add_top_level_command
+from git_project import (
+    Event,
+    GitProjectError,
+    HookError,
+    Plugin,
+    add_top_level_command,
+    emit,
+    prepare,
+)
+from git_project.events import REPORTS, STOPS
 
 from git_project_core_plugins.common import (
     _refuse_redirect_vars,
@@ -105,6 +115,54 @@ _DROPPED = "dropped"
 _PENDING = "pending"
 _REBASING = "rebasing"
 _DONE = "done"
+
+
+@dataclasses.dataclass(frozen=True)
+class RestackPostmove(Event):
+    """restack moved a branch. cwd is its worktree. passengers is a tuple of
+    the short names of the branches its rebase carried.
+
+    """
+
+    name = "restack.postmove"
+    rule = STOPS
+    env_prefix = "GIT_PROJECT_RESTACK_"
+    legacy_keys = ("restack.postmove", None)
+
+    session: str
+    branch: str
+    worktree: str
+    old_tip: str
+    new_tip: str
+    passengers: tuple[str, ...]
+
+    def environ(self):
+        env = super().environ()
+        env["GIT_PROJECT_RESTACK_EVENT"] = "postmove"
+        env["GIT_PROJECT_RESTACK_PASSENGERS"] = " ".join(self.passengers)
+        return env
+
+
+@dataclasses.dataclass(frozen=True)
+class RestackFinish(Event):
+    """restack moved every branch. report is the archived state file and
+    status the exit status restack will return.
+
+    """
+
+    name = "restack.finish"
+    rule = REPORTS
+    env_prefix = "GIT_PROJECT_RESTACK_"
+    legacy_keys = ("restack.finish", None)
+
+    session: str
+    report: str
+    status: int
+
+    def environ(self):
+        env = super().environ()
+        env["GIT_PROJECT_RESTACK_EVENT"] = "finish"
+        return env
 
 
 class _StopError(Exception):
@@ -331,22 +389,6 @@ def _named_by_operations(git, entries):
     return named
 
 
-def _run_attached(cwd, args, env=None):
-    """Run a command in cwd with the terminal attached and return its exit
-    status. A Ctrl-C reaches the child too, so wait for it before passing
-    the interrupt on.
-
-    """
-    sys.stdout.flush()
-    sys.stderr.flush()
-    proc = subprocess.Popen(args, cwd=cwd, env=env)
-    try:
-        return proc.wait()
-    except KeyboardInterrupt:
-        proc.wait()
-        raise
-
-
 def _git_version(cwd):
     match = re.search(r"(\d+)\.(\d+)", _out(cwd, "version"))
     return (int(match[1]), int(match[2])) if match else (0, 0)
@@ -464,7 +506,6 @@ class _Restack:
         self.lock_fd = None
         self.session = None
         self.dir = None
-        self.hooks = {}
 
     # Paths
 
@@ -666,6 +707,10 @@ class _Restack:
         common = proc.stdout.strip()
         self.dir = os.path.join(common, f"{self.ns}-restack")
 
+        # Before the lock, so a bad hook refuses before anything is written.
+        if mode != "--abort" and not a.no_hook:
+            self.prepare_hooks()
+
         writes = mode != "--check" and not a.dry_run
         self.take_lock(create=writes)
 
@@ -742,26 +787,12 @@ class _Restack:
             )
         ]
 
-    def read_hooks(self):
-        for name in ("postmove", "finish"):
-            proc = _git(
-                self.cwd,
-                "config",
-                "--get",
-                f"{self.ns}.restack.{name}",
-                check=False,
-            )
-            if proc.returncode == 0:
-                self.hooks[name] = proc.stdout.rstrip("\n")
-            elif proc.returncode != 1:
-                raise _refused(
-                    [
-                        (
-                            f"cannot read {self.ns}.restack.{name}: "
-                            f"{proc.stderr.strip()}"
-                        )
-                    ]
-                )
+    def prepare_hooks(self):
+        for event_class in (RestackPostmove, RestackFinish):
+            try:
+                prepare(event_class)
+            except GitProjectError as error:
+                raise _refused([str(error)]) from None
 
     def read_autosquash(self, problems):
         key = f"{self.ns}.restack.autosquash"
@@ -802,8 +833,6 @@ class _Restack:
             )
         if a.interactive and not a.dry_run:
             problems += self.editor_problems()
-        if not a.no_hook:
-            self.read_hooks()
         state = _Discovery(self, check).run(problems)
 
         self.print_plan(state)
@@ -1680,30 +1709,24 @@ class _Restack:
         )
 
     def run_postmove(self, state, m):
-        command = self.hooks.get("postmove")
-        if not command:
-            return
-        env = dict(
-            os.environ,
-            GIT_PROJECT_RESTACK_EVENT="postmove",
-            GIT_PROJECT_RESTACK_SESSION=state["session"],
-            GIT_PROJECT_RESTACK_BRANCH=_short(m["ref"]),
-            GIT_PROJECT_RESTACK_WORKTREE=m["worktree"],
-            GIT_PROJECT_RESTACK_OLD_TIP=m["tip"],
-            GIT_PROJECT_RESTACK_NEW_TIP=m["new_tip"],
-            GIT_PROJECT_RESTACK_PASSENGERS=" ".join(
-                _short(p) for p in m["carries"]
-            ),
+        event = RestackPostmove(
+            cwd=m["worktree"],
+            session=state["session"],
+            branch=_short(m["ref"]),
+            worktree=m["worktree"],
+            old_tip=m["tip"],
+            new_tip=m["new_tip"],
+            passengers=tuple(_short(p) for p in m["carries"]),
         )
-        rc = _run_attached(m["worktree"], ["sh", "-c", command], env=env)
-        if rc != 0:
+        try:
+            emit(event)
+        except HookError as error:
             raise _StopError(
                 EXIT_FAILED,
-                f"the {self.ns}.restack.postmove hook failed with status "
-                f"{rc} for {_short(m['ref'])}. Fix it and run `{self.prog} "
-                f"restack --continue`, which runs it again, or add "
-                f"--no-hook to skip it",
-            )
+                f"{event.branch}: {error}. Fix it and run `{self.prog} "
+                f"restack --continue`, which runs every postmove hook "
+                f"again, or add --no-hook to skip them",
+            ) from None
 
     # The end
 
@@ -1747,22 +1770,19 @@ class _Restack:
                 "--interactive: a changed patch does not change the exit "
                 "status"
             )
-        command = self.hooks.get("finish")
-        if command and not self.clargs.no_hook:
-            env = dict(
-                os.environ,
-                GIT_PROJECT_RESTACK_EVENT="finish",
-                GIT_PROJECT_RESTACK_SESSION=state["session"],
-                GIT_PROJECT_RESTACK_REPORT=report,
-                GIT_PROJECT_RESTACK_STATUS=str(code),
+        if not self.clargs.no_hook:
+            event = RestackFinish(
+                cwd=self.cwd,
+                session=state["session"],
+                report=report,
+                status=code,
             )
-            rc = _run_attached(self.cwd, ["sh", "-c", command], env=env)
-            if rc != 0:
+            try:
+                emit(event)
+            except HookError as error:
                 raise _StopError(
-                    EXIT_FAILED,
-                    f"the {self.ns}.restack.finish hook failed with status "
-                    f"{rc}. Every branch moved, see {report}",
-                )
+                    EXIT_FAILED, f"{error}. Every branch moved, see {report}"
+                ) from None
         return code
 
     def skipped(self, state):
@@ -1850,8 +1870,6 @@ class _Restack:
             problems = self.editor_problems()
             if problems:
                 raise _refused(problems)
-        if not self.clargs.no_hook:
-            self.read_hooks()
         if skip:
             found = False
             for m in self.movers(state):
@@ -2748,13 +2766,30 @@ class RestackPlugin(Plugin):
     rebase that left its branch unmoved, and 4 for a git, hook or
     internal failure.
 
-    The config command ``<project>.restack.postmove`` runs in each mover's
-    worktree after it moves, and ``<project>.restack.finish`` runs once at
-    the end. They read ``GIT_PROJECT_RESTACK_*`` environment variables:
-    ``EVENT``, ``SESSION``, and for postmove ``BRANCH``, ``WORKTREE``,
-    ``OLD_TIP``, ``NEW_TIP`` and ``PASSENGERS``, and for finish ``REPORT``
-    and ``STATUS``. A failed postmove hook stops restack with status 4,
-    and ``--continue`` runs it again. ``--no-hook`` runs neither.
+    restack emits two events. ``restack.postmove`` fires in each mover's
+    worktree after it moves, and ``restack.finish`` fires once at the end.
+    Plugins may subscribe to them, and each also runs a config command
+    through ``sh -c``. The command is in
+    ``<project>.hook.restack.postmove.command`` or
+    ``<project>.hook.restack.finish.command``. When that key is unset,
+    restack reads the older ``<project>.restack.postmove`` or
+    ``<project>.restack.finish``. A key set to the empty string runs no
+    command. The command reads ``GIT_PROJECT_RESTACK_*`` environment
+    variables: ``EVENT``, ``SESSION``, and for postmove ``BRANCH``,
+    ``WORKTREE``, ``OLD_TIP``, ``NEW_TIP`` and ``PASSENGERS``, and for
+    finish ``REPORT`` and ``STATUS``. It uses the terminal, unless
+    ``<project>.hook.<event>.timeout`` gives it a number of seconds. Then
+    it runs in its own session with no standard input, and is stopped
+    when the time runs out.
+
+    restack checks each command and timeout before it changes anything,
+    and refuses a command that does not parse or a timeout that is not a
+    whole number from 1 to 86400. A failed postmove subscriber or command
+    stops restack with status 4 and runs no later one. ``--continue``
+    delivers that postmove event to every subscriber again, so a
+    subscriber must be safe to run twice. Every finish subscriber runs,
+    and any failure gives status 4. ``--no-hook`` delivers neither event,
+    to plugins or to config commands.
 
     See also::
 

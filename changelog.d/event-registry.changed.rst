@@ -1,0 +1,1 @@
+The post-migration command now runs through ``sh -c`` with ``GIT_PROJECT_MIGRATE_*`` variables, instead of being split into words. An empty value runs no command instead of being refused. A failure records ``failed`` and each failed subscriber in ``post`` in the manifest. core-plugins needs git-project 0.1.7 or later.

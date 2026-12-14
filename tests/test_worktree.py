@@ -37,10 +37,12 @@ import common
 import git_project
 import pygit2
 import pytest
+from git_project import events
 from git_project.test_support.common import create_commit
 
 from git_project_core_plugins import Worktree, WorktreePlugin
 from git_project_core_plugins.worktree import (
+    WorktreePostmigrate,
     _git_worktree_at,
     _status_paths,
     command_worktree_add,
@@ -2727,7 +2729,7 @@ def test_worktree_migrate_dry_run_skips_post_hook(flat_clone, script_runner):
             [sys.executable, "-c", "import sys; sys.exit(3)"],
             "failed with status 3",
         ),
-        (["/nonexistent/post-hook"], "could not start"),
+        (["/nonexistent/post-hook"], "failed with status 127"),
         (
             [sys.executable, "-c", "import os; os.kill(os.getpid(), 9)"],
             "was killed by signal 9",
@@ -2751,7 +2753,7 @@ def test_worktree_migrate_post_hook_fails(
 
     assert not result.success
     output = result.stdout + result.stderr
-    message = f"the command in project.postmigrate {error}"
+    message = f"project.postmigrate: the command {error}"
     assert message in output
     assert output.index(f"Migrated {fc.top}.") < output.index(message)
     assert shlex.join(command) not in output
@@ -2759,7 +2761,15 @@ def test_worktree_migrate_post_hook_fails(
     check_umbrella_gitdir(fc.top, fc.store.name)
     manifest = json.loads((fc.store / "git-project-migrate.json").read_text())
     assert manifest["complete"] is True
-    assert manifest["post"]["status"].startswith(error)
+    assert manifest["post"] == {
+        "status": "failed",
+        "failures": [
+            {
+                "subscriber": "project.postmigrate",
+                "message": f"the command {error}",
+            }
+        ],
+    }
 
 
 def _spawning_hook(base, ignore_term=False, child_cleans=False):
@@ -2837,10 +2847,10 @@ def test_worktree_migrate_post_hook_timeout(flat_clone, script_runner):
 
     assert not result.success
     reason = "timed out after 1 seconds"
-    assert f"the command in project.postmigrate {reason}" in (
+    assert f"project.postmigrate: the command {reason}" in (
         result.stdout + result.stderr
     )
-    assert _post_status(fc) == reason
+    assert _post_status(fc) == "failed"
     assert hook.spawned.exists()
     _wait_out_grandchild()
     assert not hook.marker.exists()
@@ -2849,10 +2859,8 @@ def test_worktree_migrate_post_hook_timeout(flat_clone, script_runner):
 def test_worktree_migrate_post_hook_ignores_sigterm(
     flat_clone, script_runner, monkeypatch
 ):
-    from git_project_core_plugins import worktree as worktree_module
-
     fc = flat_clone
-    monkeypatch.setattr(worktree_module, "_POST_KILL_GRACE", 0.5)
+    monkeypatch.setattr(events, "_KILL_GRACE", 0.5)
     hook = _spawning_hook(fc.base, ignore_term=True)
     _set_hook(fc, hook.command, timeout="1")
 
@@ -2862,7 +2870,7 @@ def test_worktree_migrate_post_hook_ignores_sigterm(
     # Only SIGKILL stops the hook before its 30 second sleep ends.
     assert time.monotonic() - began < 15
     assert not result.success
-    assert "the command in project.postmigrate timed out after 1 seconds" in (
+    assert "project.postmigrate: the command timed out after 1 seconds" in (
         result.stdout + result.stderr
     )
     assert hook.spawned.exists()
@@ -2903,7 +2911,7 @@ def _interrupting_popen(module, command, spawned, in_grace=False):
                     InterruptedPopen.interrupted = True
                     _wait_for(spawned)
                     raise KeyboardInterrupt
-                if in_grace and timeout == module._POST_KILL_GRACE:
+                if in_grace and timeout == module._KILL_GRACE:
                     raise KeyboardInterrupt
             return super().wait(timeout)
 
@@ -2914,18 +2922,19 @@ def _interrupting_popen(module, command, spawned, in_grace=False):
 def test_worktree_migrate_post_hook_interrupted(
     flat_clone, script_runner, monkeypatch, in_grace
 ):
-    from git_project_core_plugins import worktree as worktree_module
-
     fc = flat_clone
     # Ignoring SIGTERM, so a second Ctrl-C leaves only the SIGKILL to stop
     # it.
     hook = _spawning_hook(fc.base, ignore_term=in_grace)
     _set_hook(fc, hook.command)
     monkeypatch.setattr(
-        worktree_module.subprocess,
+        events.subprocess,
         "Popen",
         _interrupting_popen(
-            worktree_module, hook.command, hook.spawned, in_grace
+            events,
+            ["sh", "-c", shlex.join(hook.command)],
+            hook.spawned,
+            in_grace,
         ),
     )
 
@@ -2938,10 +2947,10 @@ def test_worktree_migrate_post_hook_interrupted(
 
     assert time.monotonic() - began < 15
     assert not result.success
-    assert "the command in project.postmigrate was interrupted" in (
+    assert "the worktree.postmigrate hook was interrupted" in (
         result.stdout + result.stderr
     )
-    assert _post_status(fc) == "was interrupted"
+    assert _post_status(fc) == "interrupted"
     assert hook.spawned.exists()
     _wait_out_grandchild()
     assert not hook.marker.exists()
@@ -2962,9 +2971,10 @@ def test_worktree_migrate_refuses_bad_post_timeout(
     result = _migrate(script_runner, fc.top, "--apply")
 
     assert not result.success
+    origin = f"file:{fc.top / '.git' / 'config'}"
     assert (
-        "refuse: project.postmigratetimeout is not a whole number of seconds "
-        "from 1 to 86400" in result.stdout
+        f"refuse: project.postmigratetimeout from {origin} is not a whole "
+        "number of seconds from 1 to 86400" in result.stdout
     )
     assert _snapshot(fc) == before
 
@@ -3011,14 +3021,12 @@ def test_worktree_migrate_post_hook_without_origin(
 
     fc = flat_clone
     _set_hook(fc, [sys.executable, "-c", "pass"])
-    real = worktree_module._git_or_none
+    real = worktree_module.prepare
 
-    def no_origin(*args):
-        if "--show-origin" in args:
-            return None
-        return real(*args)
+    def no_origin(*args, **kwargs):
+        return real(*args, **kwargs)._replace(origin=None)
 
-    monkeypatch.setattr(worktree_module, "_git_or_none", no_origin)
+    monkeypatch.setattr(worktree_module, "prepare", no_origin)
 
     result = _migrate(script_runner, fc.top)
 
@@ -3028,22 +3036,170 @@ def test_worktree_migrate_post_hook_without_origin(
     )
 
 
-@pytest.mark.parametrize(
-    "value, reason",
-    [("'unbalanced", "is not a valid command"), ("", "is empty")],
-)
-def test_worktree_migrate_refuses_bad_post_hook(
-    flat_clone, script_runner, value, reason
-):
+def test_worktree_migrate_refuses_bad_post_hook(flat_clone, script_runner):
     fc = flat_clone
-    _out("-C", str(fc.top), "config", "project.postmigrate", value)
+    _out("-C", str(fc.top), "config", "project.postmigrate", "'unbalanced")
     before = _snapshot(fc)
 
     result = _migrate(script_runner, fc.top, "--apply")
 
     assert not result.success
-    assert f"refuse: project.postmigrate {reason}" in result.stdout
+    origin = f"file:{fc.top / '.git' / 'config'}"
+    assert (
+        f"refuse: project.postmigrate from {origin} is not a valid shell "
+        "command" in result.stdout
+    )
+    assert "unbalanced" not in result.stdout + result.stderr
     assert _snapshot(fc) == before
+
+
+def test_worktree_migrate_empty_post_hook_runs_nothing(
+    flat_clone, script_runner
+):
+    fc = flat_clone
+    _out("-C", str(fc.top), "config", "project.postmigrate", "")
+
+    result = _migrate(script_runner, fc.top, "--apply")
+
+    assert result.success, result.stdout + result.stderr
+    manifest = json.loads((fc.store / "git-project-migrate.json").read_text())
+    assert "post" not in manifest
+
+
+def _subscribe(monkeypatch, callback):
+    """Subscribe callback to WorktreePostmigrate in the next run."""
+    real = git_project.PluginManager.subscribe_plugins
+
+    def subscribe_plugins(self, registry):
+        real(self, registry)
+        registry.add(WorktreePostmigrate, callback, "test")
+
+    monkeypatch.setattr(
+        git_project.PluginManager, "subscribe_plugins", subscribe_plugins
+    )
+
+
+def test_worktree_migrate_new_hook_key_wins(flat_clone, script_runner):
+    fc = flat_clone
+    record = fc.base / "post.log"
+    top = str(fc.top)
+    _out(
+        "-C", top, "config", "project.postmigrate", f"echo legacy >> {record}"
+    )
+    _out(
+        "-C",
+        top,
+        "config",
+        "project.hook.worktree.postmigrate.command",
+        f'echo "$GIT_PROJECT_MIGRATE_TOP" >> {record}',
+    )
+    # A record for a worktree named migrate shares no key with the hook.
+    _out("-C", top, "config", "project.worktree.migrate.path", "/elsewhere")
+
+    result = _migrate(script_runner, fc.top, "--apply")
+
+    assert result.success, result.stdout + result.stderr
+    assert record.read_text() == f"{fc.top}\n"
+    assert _post_status(fc) == "ok"
+    assert (
+        _out("-C", top, "config", "project.worktree.migrate.path").strip()
+        == "/elsewhere"
+    )
+
+
+def test_worktree_migrate_records_a_failed_subscriber(
+    flat_clone, script_runner, monkeypatch
+):
+    fc = flat_clone
+    seen = []
+
+    def fail(event):
+        seen.append(event.manifest)
+        raise RuntimeError("no luck")
+
+    _subscribe(monkeypatch, fail)
+
+    result = _migrate(script_runner, fc.top, "--apply")
+
+    assert not result.success
+    assert "test: no luck" in result.stdout + result.stderr
+    assert seen == [str(fc.store / "git-project-migrate.json")]
+    manifest = json.loads((fc.store / "git-project-migrate.json").read_text())
+    assert manifest["post"] == {
+        "status": "failed",
+        "failures": [{"subscriber": "test", "message": "no luck"}],
+    }
+
+
+def test_worktree_migrate_no_hook_skips_every_subscriber(
+    flat_clone, script_runner, monkeypatch
+):
+    fc = flat_clone
+    calls = []
+    _subscribe(monkeypatch, calls.append)
+    # Not even checked under --no-hook.
+    _out("-C", str(fc.top), "config", "project.postmigrate", "'unbalanced")
+
+    result = _migrate(script_runner, fc.top, "--apply", "--no-hook")
+
+    assert result.success, result.stdout + result.stderr
+    assert calls == []
+    assert _post_status(fc) == "skipped"
+
+
+def test_worktree_migrate_reads_the_hook_from_the_common_store(
+    flat_clone, script_runner
+):
+    # A dry run only: --apply with extensions.worktreeConfig fails at verify.
+    # The run reuses the snapshot this dry run shows.
+    fc = flat_clone
+    record = fc.base / "post.log"
+    top = str(fc.top)
+    _out("-C", top, "config", "extensions.worktreeConfig", "true")
+    _out("-C", top, "config", "project.postmigrate", f"echo store >> {record}")
+    _out(
+        "-C",
+        str(fc.topic),
+        "config",
+        "--worktree",
+        "project.postmigrate",
+        f"echo linked >> {record}",
+    )
+    origin = f"file:{fc.top / '.git' / 'config'}"
+
+    result = _migrate(script_runner, fc.topic)
+
+    assert result.success, result.stdout + result.stderr
+    assert f"in project.postmigrate from {origin}," in result.stdout
+
+
+def test_worktree_migrate_runs_the_hook_the_common_store_selects(
+    flat_clone, script_runner
+):
+    # The include matches only the store's path before the move, and not
+    # the linked worktree migrate runs from.
+    fc = flat_clone
+    record = fc.base / "post.log"
+    include = fc.base / "hook.inc"
+    _out(
+        "config",
+        "--file",
+        str(include),
+        "project.postmigrate",
+        f"echo included >> {record}",
+    )
+    _out(
+        "-C",
+        str(fc.top),
+        "config",
+        f"includeIf.gitdir:{fc.top / '.git'}.path",
+        str(include),
+    )
+
+    result = _migrate(script_runner, fc.topic, "--apply")
+
+    assert result.success, result.stdout + result.stderr
+    assert record.read_text() == "included\n"
 
 
 def _rollback(manifest):

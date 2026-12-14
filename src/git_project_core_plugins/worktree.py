@@ -28,10 +28,8 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
-import time
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,13 +37,18 @@ from pathlib import Path
 import pygit2
 from git_project import (
     ConfigObject,
+    Event,
     GitProjectError,
+    HookError,
     Plugin,
     Project,
     ScopedConfigObject,
     add_top_level_command,
     capture_command,
+    emit,
+    prepare,
 )
+from git_project.events import REPORTS, Hook
 
 from git_project_core_plugins.artifact import (
     _remove_paths,
@@ -1048,15 +1051,26 @@ _MIGRATE_MANIFEST = "git-project-migrate.json"
 
 _REFS_FORMAT = "--format=%(objectname) %(refname)"
 
-# Long enough for a hook that sets up a virtualenv, short enough that a hung
-# hook does not hold the terminal forever.
-_POST_TIMEOUT = 600
-# A day. Popen.wait overflows on a huge value, and that would only show
-# after the migration.
-_POST_TIMEOUT_MAX = 86400
 
-# How long a hook has to exit after SIGTERM before it gets SIGKILL.
-_POST_KILL_GRACE = 5
+@dataclass(frozen=True)
+class WorktreePostmigrate(Event):
+    """worktree migrate converted a clone. cwd and top are its top
+    directory, store the new git directory and manifest the migration
+    manifest in it.
+
+    """
+
+    name = "worktree.postmigrate"
+    rule = REPORTS
+    env_prefix = "GIT_PROJECT_MIGRATE_"
+    legacy_keys = ("postmigrate", "postmigratetimeout")
+    # Long enough for a hook that sets up a virtualenv, short enough that a
+    # hung hook does not hold the terminal forever.
+    default_timeout = 600
+
+    top: str
+    store: str
+    manifest: str
 
 
 @dataclass
@@ -1091,10 +1105,8 @@ class _MigratePlan:
     commondirs: list[tuple[Path, str]] = field(default_factory=list)
     # (branch, commits not on base or None when git cannot tell, base)
     unpushed: list[tuple[str, int | None, str]] = field(default_factory=list)
-    post_key: str = ""
-    post_hook: list[str] = field(default_factory=list)
-    post_origin: str = ""
-    post_timeout: int = _POST_TIMEOUT
+    # None under --no-hook.
+    post: Hook | None = None
 
 
 def _git(*args):
@@ -1391,46 +1403,23 @@ def _find_main_branch(git, ns, gitdir_args):
     return main_branch
 
 
-def _plan_unpushed_and_hook(plan, ns, gitdir_args, main_branch):
+def _plan_unpushed_and_hook(plan, gitdir_args, main_branch, no_hook):
     """List unpushed branches and plan the hook, for either form."""
     _find_unpushed(plan, gitdir_args, main_branch)
-
-    # A key on the project section, outside the sections that worktrees and
-    # run objects own. A run alias named postmigrate would share it.
-    plan.post_key = f"{ns}.postmigrate"
-    hook = _git_or_none(*gitdir_args, "config", "--get", plan.post_key)
-    if hook is not None:
-        origin = _git_or_none(
-            *gitdir_args, "config", "--show-origin", "--get", plan.post_key
-        )
-        plan.post_origin = (origin or "").partition("\t")[0]
-        # Refuse now, while nothing has changed, rather than migrate and then
-        # fail to run the hook.
-        try:
-            plan.post_hook = shlex.split(hook)
-        except ValueError:
-            plan.refusals.append(f"{plan.post_key} is not a valid command")
-        else:
-            if not plan.post_hook:
-                plan.refusals.append(f"{plan.post_key} is empty")
-    timeout_key = f"{ns}.postmigratetimeout"
-    timeout = _git_or_none(*gitdir_args, "config", "--get", timeout_key)
-    if timeout is not None:
-        if (
-            re.fullmatch(r"[0-9]+", timeout.strip())
-            and 0 < int(timeout) <= _POST_TIMEOUT_MAX
-        ):
-            plan.post_timeout = int(timeout)
-        else:
-            plan.refusals.append(
-                f"{timeout_key} is not a whole number of seconds from 1 to "
-                f"{_POST_TIMEOUT_MAX}"
-            )
+    if no_hook:
+        return
+    # Refuse now, while nothing has changed, rather than migrate and then
+    # fail to run the hook. The store's config, not the current worktree's.
+    try:
+        plan.post = prepare(WorktreePostmigrate, git_args=gitdir_args)
+    except GitProjectError as error:
+        plan.refusals.append(str(error))
 
 
-def _plan_migration(git, project):
+def _plan_migration(git, project, no_hook=False):
     """Work out every step of a migration without changing anything. Collect
     every reason to refuse that it finds. Some basic checks stop early.
+    no_hook skips the post-migration hook.
 
     """
     plan = _MigratePlan()
@@ -1499,7 +1488,7 @@ def _plan_migration(git, project):
         # A bare store needs no main branch, so a missing one is no refusal.
         ns = project.get_section()
         main_branch = _find_main_branch(git, ns, gitdir_args)
-        _plan_unpushed_and_hook(plan, ns, gitdir_args, main_branch)
+        _plan_unpushed_and_hook(plan, gitdir_args, main_branch, no_hook)
         return plan
 
     entries = git.get_worktree_entries()
@@ -1515,7 +1504,7 @@ def _plan_migration(git, project):
     if main_branch is None:
         plan.refusals.append("cannot determine the main branch")
         return plan
-    _plan_unpushed_and_hook(plan, ns, gitdir_args, main_branch)
+    _plan_unpushed_and_hook(plan, gitdir_args, main_branch, no_hook)
 
     main_ref = entries[0].refname
     if main_ref is not None and main_ref != f"refs/heads/{main_branch}":
@@ -1726,10 +1715,10 @@ def _plan_steps(plan, main):
 
 def _post_step(plan):
     # The key and not the command, which may hold a credential.
-    if not plan.post_hook:
+    if plan.post is None or not plan.post.command:
         return []
-    origin = f" from {plan.post_origin}" if plan.post_origin else ""
-    return [f"run the command in {plan.post_key}{origin}, in {plan.top}"]
+    origin = f" from {plan.post.origin}" if plan.post.origin else ""
+    return [f"run the command in {plan.post.key}{origin}, in {plan.top}"]
 
 
 def _bare_plan_steps(plan):
@@ -2129,61 +2118,56 @@ def _apply_bare_at_root(plan, git):
         raise GitProjectError(message) from exception
 
 
-def _kill_post_hook(process):
-    """Stop the hook's process group: SIGTERM, a grace period, then SIGKILL."""
-    deadline = time.monotonic() + _POST_KILL_GRACE
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=_POST_KILL_GRACE)
-        # The leader is gone, but the rest of the group gets the same grace.
-        while time.monotonic() < deadline:
-            os.killpg(process.pid, 0)
-            time.sleep(0.05)
-    # A second Ctrl-C cuts the grace short. It must not skip the SIGKILL.
-    except (ProcessLookupError, subprocess.TimeoutExpired, KeyboardInterrupt):
-        pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
-
-
 def _run_post_hook(plan):
-    """Run the post-migration command in <top>. Return None on success, and
-    otherwise what went wrong.
+    """Deliver the WorktreePostmigrate event. Return the manifest's post
+    entry, and the error to raise or None.
 
     """
+    manifest_path = plan.store_new / _MIGRATE_MANIFEST
+    event = WorktreePostmigrate(
+        cwd=str(plan.top),
+        top=str(plan.top),
+        store=str(plan.store_new),
+        manifest=str(manifest_path),
+    )
+    rerun = f"The migration stays. Rerun what failed by hand in {plan.top}."
     try:
-        # No stdin, so a hook that prompts fails rather than waits for the
-        # timeout. Its own session, so a kill reaches its children too.
-        process = subprocess.Popen(
-            plan.post_hook,
-            cwd=plan.top,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
+        emit(event)
+    except HookError as error:
+        post = {
+            "status": "failed",
+            "failures": [
+                {"subscriber": who, "message": what}
+                for who, what in error.failures
+            ],
+        }
+        return post, GitProjectError(
+            f"worktree migrate is complete, but {error}. {rerun}"
         )
-    except OSError as exception:
-        return f"could not start: {exception.strerror}"
-    try:
-        returncode = process.wait(timeout=plan.post_timeout)
-    except subprocess.TimeoutExpired:
-        _kill_post_hook(process)
-        return f"timed out after {plan.post_timeout} seconds"
     except KeyboardInterrupt:
-        # The terminal's Ctrl-C does not reach the hook's session.
-        _kill_post_hook(process)
-        return "was interrupted"
-    if returncode < 0:
-        return f"was killed by signal {-returncode}"
-    if returncode != 0:
-        return f"failed with status {returncode}"
-    return None
+        return {"status": "interrupted"}, GitProjectError(
+            f"worktree migrate is complete, but the {event.name} hook was "
+            f"interrupted. {rerun}"
+        )
+    return {"status": "ok"}, None
+
+
+def _record_post(plan, post):
+    """Write post to the manifest's post entry."""
+    manifest_path = plan.store_new / _MIGRATE_MANIFEST
+    try:
+        manifest = json.loads(manifest_path.read_text())
+        if not isinstance(manifest, dict):
+            raise ValueError("the manifest is not an object")
+        manifest["post"] = post
+        _write_manifest(manifest_path, manifest)
+    except (OSError, ValueError):
+        print(f"warn: cannot record the hook result in {manifest_path}")
 
 
 def command_worktree_migrate(git, gitproject, project, clargs):
     """Implement git-project worktree migrate."""
-    plan = _plan_migration(git, project)
+    plan = _plan_migration(git, project, no_hook=clargs.no_hook)
     _print_plan(plan)
 
     if plan.refusals:
@@ -2209,23 +2193,13 @@ def command_worktree_migrate(git, gitproject, project, clargs):
         f"Migrated {plan.top}. The manifest is in {plan.store_new}.",
         flush=True,
     )
-    if plan.post_hook:
-        error = _run_post_hook(plan)
-        manifest_path = plan.store_new / _MIGRATE_MANIFEST
-        try:
-            manifest = json.loads(manifest_path.read_text())
-            if not isinstance(manifest, dict):
-                raise ValueError("the manifest is not an object")
-            manifest["post"] = {"status": error or "ok"}
-            _write_manifest(manifest_path, manifest)
-        except (OSError, ValueError):
-            print(f"warn: cannot record the hook result in {manifest_path}")
+    if clargs.no_hook:
+        _record_post(plan, {"status": "skipped"})
+    elif plan.post is not None and plan.post.subscribed:
+        post, error = _run_post_hook(plan)
+        _record_post(plan, post)
         if error is not None:
-            raise GitProjectError(
-                f"worktree migrate is complete, but the command in "
-                f"{plan.post_key} {error}. The migration stays. Run the "
-                f"command again by hand in {plan.top}."
-            )
+            raise error
     return 0
 
 
@@ -2256,7 +2230,7 @@ class WorktreePlugin(Plugin):
       git <project> worktree rm [-f] [--keep-branch] [--keep-remote-branch]
                                 [--check] [--multirepo <set>] <name>
       git <project> worktree config <ident> [--add] [--unset] <name> [<value>]
-      git <project> worktree migrate [--apply]
+      git <project> worktree migrate [--apply] [--no-hook]
 
     ``worktree add`` creates a worktree at <name-or-path> and checks out a
     branch in it. In the umbrella layout, a relative <name-or-path> that does
@@ -2460,22 +2434,35 @@ class WorktreePlugin(Plugin):
     branches with an upstream. The list is for information and does not
     stop the migration.
 
-    After a successful ``--apply`` of either kind, migrate runs the
-    command in ``<project>.postmigrate``, if it is set, in <top>. The value
-    is split into words as a shell would split it, but no shell runs it, so
-    pipes, redirections and variables do not work. The command runs in its
-    own session and gets no standard input. It has the number of seconds in
-    ``<project>.postmigratetimeout`` to finish, 600 when that is unset. On
-    a timeout or a Ctrl-C, migrate sends SIGTERM to the command's process
-    group, then SIGKILL after five seconds. A process that starts its own
-    session or process group is not stopped. Only a Ctrl-C or the timeout
-    stops the command. A hangup or a SIGTERM to migrate does not reach it.
-    The result goes in ``post.status`` in the manifest, ``ok`` or the
-    reason it failed. When the command fails or is interrupted, the
-    migration stays done and migrate exits with a failure status. The dry
-    run shows the step and the config file that sets the command, but does
-    not run it. Migrate refuses a command it cannot split, an empty one,
-    and a timeout that is not a whole number from 1 to 86400.
+    After a successful ``--apply`` of either kind, migrate emits the
+    ``worktree.postmigrate`` event. Plugins may subscribe to it, and it
+    also runs the config command in
+    ``<project>.hook.worktree.postmigrate.command`` through ``sh -c`` in
+    <top>. When that key is unset, migrate reads the older
+    ``<project>.postmigrate``. A key set to the empty string runs no
+    command. Config is read from the clone's git directory, not from the
+    current worktree. The command reads ``GIT_PROJECT_MIGRATE_TOP``,
+    ``GIT_PROJECT_MIGRATE_STORE`` and ``GIT_PROJECT_MIGRATE_MANIFEST``.
+    It runs in its own session and gets no standard input. It has the
+    number of seconds in ``<project>.hook.worktree.postmigrate.timeout``,
+    or else ``<project>.postmigratetimeout``, to finish, and 600 when both
+    are unset. On a timeout or a Ctrl-C, migrate sends SIGTERM to the
+    command's process group, then SIGKILL after five seconds. A process
+    that starts its own session or process group is not stopped. Only a
+    Ctrl-C or the timeout stops the command. A hangup or a SIGTERM to
+    migrate does not reach it.
+
+    The result goes in ``post`` in the manifest. Its ``status`` is ``ok``,
+    ``failed``, ``interrupted``, or ``skipped`` under ``--no-hook``. A
+    failure lists each subscriber or config key that failed, with its
+    message, in ``post.failures``. With no command and no subscriber there
+    is no ``post`` entry. When a subscriber or the command fails or is
+    interrupted, the migration stays done and migrate exits with a failure
+    status. The dry run shows the step, the key and the config file that
+    sets the command, but does not run it. Migrate refuses a command that
+    does not parse and a timeout that is not a whole number from 1 to
+    86400. ``--no-hook`` delivers the event to no subscriber and no
+    command, and skips those checks.
 
     ``--apply`` writes the plan to ``git-project-migrate.json`` in the git
     directory. Before each step runs, its name goes in ``current_step``.
@@ -2704,6 +2691,11 @@ class WorktreePlugin(Plugin):
             "--apply",
             action="store_true",
             help="Make the changes, instead of only printing them",
+        )
+        worktree_migrate_parser.add_argument(
+            "--no-hook",
+            action="store_true",
+            help="Deliver no post-migration hook",
         )
 
         # add a clone option to create a umbrella layout.
