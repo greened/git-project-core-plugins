@@ -1,1 +1,0 @@
-restack and worktree migrate emit events that plugins can subscribe to: ``restack.postmove``, ``restack.finish`` and ``worktree.postmigrate``. Each also runs the config command in ``<project>.hook.<event>.command``, with an optional ``<project>.hook.<event>.timeout``. The older keys still work when the new one is unset. ``worktree migrate`` gains ``--no-hook``.

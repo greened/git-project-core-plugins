@@ -31,6 +31,16 @@ ChangeLog
 `Unreleased`_
 -------------
 
+`0.2.0`_ - 2026-12-14
+---------------------
+Added
+.....
+- restack and worktree migrate emit events that plugins can subscribe to: ``restack.postmove``, ``restack.finish`` and ``worktree.postmigrate``. Each also runs the config command in ``<project>.hook.<event>.command``, with an optional ``<project>.hook.<event>.timeout``. The older keys still work when the new one is unset. ``worktree migrate`` gains ``--no-hook``.
+
+Changed
+.......
+- The post-migration command now runs through ``sh -c`` with ``GIT_PROJECT_MIGRATE_*`` variables, instead of being split into words. An empty value runs no command instead of being refused. A failure records ``failed`` and each failed subscriber in ``post`` in the manifest. core-plugins needs git-project 0.1.7 or later.
+
 `0.1.8`_ - 2026-12-11
 ---------------------
 Changed
@@ -363,7 +373,8 @@ Fixed
   404. Issues named ``unknown/greened``, a leftover from hatch's project
   template, and Documentation misspelled the package name.
 
-.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.1.8...HEAD
+.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.2.0...HEAD
+.. _0.2.0: https://github.com/greened/git-project-core-plugins/compare/v0.1.8...v0.2.0
 .. _0.1.8: https://github.com/greened/git-project-core-plugins/compare/v0.1.7...v0.1.8
 .. _0.1.7: https://github.com/greened/git-project-core-plugins/compare/v0.1.6...v0.1.7
 .. _0.1.6: https://github.com/greened/git-project-core-plugins/compare/v0.1.5...v0.1.6
