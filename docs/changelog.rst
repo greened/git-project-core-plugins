@@ -31,6 +31,12 @@ ChangeLog
 `Unreleased`_
 -------------
 
+`0.2.1`_ - 2026-12-15
+---------------------
+Fixed
+.....
+- ``worktree migrate --apply`` no longer fails at its verify step on a clone with ``extensions.worktreeConfig`` set to true. Migrate wrote ``core.bare`` to the store's ``config``, and under that extension every worktree reads ``core.bare`` from there, so each worktree looked bare and git could not read its status. Migrate now sets ``core.bare`` in the store's ``config.worktree`` when the extension is true, and ``init --worktree`` does the same.
+
 `0.2.0`_ - 2026-12-14
 ---------------------
 Added
@@ -373,7 +379,8 @@ Fixed
   404. Issues named ``unknown/greened``, a leftover from hatch's project
   template, and Documentation misspelled the package name.
 
-.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.2.0...HEAD
+.. _Unreleased: https://github.com/greened/git-project-core-plugins/compare/v0.2.1...HEAD
+.. _0.2.1: https://github.com/greened/git-project-core-plugins/compare/v0.2.0...v0.2.1
 .. _0.2.0: https://github.com/greened/git-project-core-plugins/compare/v0.1.8...v0.2.0
 .. _0.1.8: https://github.com/greened/git-project-core-plugins/compare/v0.1.7...v0.1.8
 .. _0.1.7: https://github.com/greened/git-project-core-plugins/compare/v0.1.6...v0.1.7
