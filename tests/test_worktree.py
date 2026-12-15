@@ -643,6 +643,31 @@ def test_worktree_init_slash_main_branch(slash_remote, tmp_path):
     _check_slash_main_worktree(workarea, ".slash.git")
 
 
+def test_worktree_init_worktree_config(remote_repository, tmp_path):
+    workarea = tmp_path / "workarea"
+    pygit2.clone_repository(f"file://{remote_repository.path}", str(workarea))
+    _out("-C", str(workarea), "config", "extensions.worktreeConfig", "true")
+
+    result = _run_git_project(workarea, "init", "--worktree")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    main = workarea / "master"
+    store = _out(
+        "-C",
+        str(main),
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ).strip()
+    assert _out("--git-dir", store, "rev-parse", "--is-bare-repository") == (
+        "true\n"
+    )
+    assert _out("-C", str(main), "rev-parse", "--is-bare-repository") == (
+        "false\n"
+    )
+    assert _out("-C", str(main), "status", "--porcelain") == ""
+
+
 def _init_empty_repository(path, remote, bare, head="elsewhere"):
     """Make a repository at path with no commits, whose HEAD names head, by
     default a branch that neither init.defaultBranch nor git's own default
@@ -2394,6 +2419,31 @@ def test_worktree_migrate_apply(flat_clone, script_runner):
     assert manifest["steps_done"][-1] == "verify"
 
 
+def test_worktree_migrate_apply_worktree_config(flat_clone, script_runner):
+    fc = flat_clone
+    _out("-C", str(fc.top), "config", "extensions.worktreeConfig", "true")
+
+    dry_run = _migrate(script_runner, fc.top)
+    result = _migrate(script_runner, fc.top, "--apply")
+
+    assert "config --worktree core.bare true" in dry_run.stdout
+    assert result.success, result.stdout + result.stderr
+    store = str(fc.store)
+    assert _out("--git-dir", store, "rev-parse", "--is-bare-repository") == (
+        "true\n"
+    )
+    assert _out(
+        "config", "-f", str(fc.store / "config.worktree"), "core.bare"
+    ) == ("true\n")
+    names = ("master", "topic", "user-feature")
+    assert [
+        _out("-C", str(fc.top / name), "rev-parse", "--is-bare-repository")
+        for name in names
+    ] == ["false\n"] * len(names)
+    manifest = json.loads((fc.store / "git-project-migrate.json").read_text())
+    assert manifest["worktree_config"] is True
+
+
 def test_worktree_migrate_apply_writes_defaults(flat_clone, script_runner):
     fc = flat_clone
     _out("-C", str(fc.top), "config", "--remove-section", "project")
@@ -3230,7 +3280,16 @@ def _rollback(manifest):
         text=True,
     ).stdout
     if undo("set_bare", bare.strip() == "true"):
-        if manifest["core_bare"] is None:
+        if manifest["worktree_config"]:
+            _out(
+                "--git-dir",
+                gitdir,
+                "config",
+                "--worktree",
+                "--unset",
+                "core.bare",
+            )
+        elif manifest["core_bare"] is None:
             _out("--git-dir", gitdir, "config", "--unset", "core.bare")
         else:
             _out(
@@ -3464,6 +3523,41 @@ def test_worktree_migrate_stops_on_failure(
     _rollback(manifest)
 
     assert _snapshot(fc, internals=False) == before
+    assert _out("-C", str(top), "status", "--porcelain") == ""
+    assert not os.path.lexists(fc.store)
+
+
+@pytest.mark.parametrize(
+    "inject, failed",
+    [(_fail_git("update-ref"), "detach_head"), (_fail_verify, "verify")],
+)
+def test_worktree_migrate_worktree_config_rolls_back(
+    flat_clone, script_runner, monkeypatch, inject, failed
+):
+    from git_project_core_plugins import worktree as worktree_module
+
+    fc = flat_clone
+    top = fc.top
+    _out("-C", str(top), "config", "extensions.worktreeConfig", "true")
+    before = _snapshot(fc, internals=False)
+
+    with monkeypatch.context() as patch:
+        inject(patch, worktree_module)
+        result = _migrate(script_runner, top, "--apply")
+
+    assert not result.success
+    assert f"failed at step {failed}" in result.stdout
+    store = fc.store if fc.store.is_dir() else top / ".git"
+    manifest = json.loads((store / "git-project-migrate.json").read_text())
+    assert manifest["worktree_config"] is True
+    assert "set_bare" in manifest["steps_done"]
+
+    _rollback(manifest)
+
+    assert _snapshot(fc, internals=False) == before
+    assert _out("-C", str(top), "rev-parse", "--is-bare-repository") == (
+        "false\n"
+    )
     assert _out("-C", str(top), "status", "--porcelain") == ""
     assert not os.path.lexists(fc.store)
 

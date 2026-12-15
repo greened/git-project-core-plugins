@@ -1098,6 +1098,7 @@ class _MigratePlan:
     refusals: list[str] = field(default_factory=list)
     ref_snapshot: list[str] = field(default_factory=list)
     core_bare: str | None = None
+    worktree_config: bool = False
     head_oid: str = ""
     # A store already bare at <top>/.git, with its worktrees in <top>.
     bare_at_root: bool = False
@@ -1120,6 +1121,33 @@ def _git_or_none(*args):
         return _git(*args)
     except Exception:
         return None
+
+
+def _worktree_config_on(gitdir):
+    """Return whether the repository at gitdir has extensions.worktreeConfig
+    set to true.
+
+    """
+    # git reads extensions only from the repository's own config.
+    flag = _git_or_none(
+        "--git-dir",
+        str(gitdir),
+        "config",
+        "--local",
+        "--bool",
+        "--get",
+        "extensions.worktreeConfig",
+    )
+    return flag is not None and flag.strip() == "true"
+
+
+def _set_bare_args(worktree_config):
+    """Return the git config arguments that make the store bare."""
+    # With extensions.worktreeConfig, every worktree reads core.bare from
+    # the shared config, so it goes in the store's own config.worktree.
+    if worktree_config:
+        return ["config", "--worktree", "core.bare", "true"]
+    return ["config", "core.bare", "true"]
 
 
 def _status(path):
@@ -1482,6 +1510,7 @@ def _plan_migration(git, project, no_hook=False):
             plan.refusals.append(f"{key} is not a boolean")
         elif flag.strip() != "false":
             plan.refusals.append(f"{key} is true")
+    plan.worktree_config = _worktree_config_on(store_old)
 
     if plan.bare_at_root:
         _plan_bare_at_root(git, project, plan, gitdir_args)
@@ -1679,7 +1708,9 @@ def _plan_steps(plan, main):
         lines.append(f"rename {top / entry} -> {main.new / entry}")
     lines.append(shlex.join(["git", "-C", str(main.new), "reset", "-q"]))
     gitdir = f"--git-dir={plan.store_old}"
-    lines.append(shlex.join(["git", gitdir, "config", "core.bare", "true"]))
+    lines.append(
+        shlex.join(["git", gitdir, *_set_bare_args(plan.worktree_config)])
+    )
     lines.append(
         shlex.join(
             [
@@ -1840,6 +1871,7 @@ def _apply(plan, main, git, project):
         "store_old": str(plan.store_old),
         "store_new": str(store_new),
         "core_bare": plan.core_bare,
+        "worktree_config": plan.worktree_config,
         "head_ref": f"refs/heads/{main.branch}",
         "head_oid": plan.head_oid,
         "main": _worktree_record(main),
@@ -1931,7 +1963,7 @@ def _apply(plan, main, git, project):
         gitdir = f"--git-dir={plan.store_old}"
         step = "set_bare"
         start(step)
-        _git(gitdir, "config", "core.bare", "true")
+        _git(gitdir, *_set_bare_args(plan.worktree_config))
         done(step)
 
         step = "detach_head"
@@ -2401,8 +2433,11 @@ class WorktreePlugin(Plugin):
     every reason it finds and makes no change of its own. Some basic checks,
     such as the git version, stop it before the rest run.
 
-    Each worktree's config moves with it. A ``worktreepath`` entry for an
-    old path stays and is reported, so remove it by hand. A project value
+    Each worktree's config moves with it. When
+    ``extensions.worktreeConfig`` is true, every worktree reads ``core.bare``
+    from the store's ``config``, so migrate sets it in the store's
+    ``config.worktree`` instead. A ``worktreepath`` entry for an old path
+    stays and is reported, so remove it by hand. A project value
     that holds an old path, such as ``<project>.builddir`` set to
     ``<old>/build``, gets a warning that names its key and not its value. The
     warning does not stop the migration, so fix the value by hand. A tool
@@ -2493,9 +2528,11 @@ class WorktreePlugin(Plugin):
       git --git-dir=<top>/.git symbolic-ref HEAD <head_ref>
       # set_bare: done when this prints true
       git --git-dir=<top>/.git config core.bare
-      # set_bare, when core_bare is not null
+      # set_bare, when worktree_config is true
+      git --git-dir=<top>/.git config --worktree --unset core.bare
+      # set_bare, when worktree_config is false and core_bare is not null
       git --git-dir=<top>/.git config core.bare <core_bare>
-      # set_bare, when core_bare is null
+      # set_bare, when worktree_config is false and core_bare is null
       git --git-dir=<top>/.git config --unset core.bare
       # each move_entry <entry>: done when <main>/<entry> exists
       mv <main>/<entry> <top>/<entry>
@@ -2980,7 +3017,12 @@ class WorktreePlugin(Plugin):
                         # Set bare and detach before removing files so they
                         # don't come back. If we detach later, files will be
                         # checkout out.
-                        p_git.config.set_item("core", "bare", "true")
+                        if _worktree_config_on(gitdir):
+                            _git(
+                                "--git-dir", str(gitdir), *_set_bare_args(True)
+                            )
+                        else:
+                            p_git.config.set_item("core", "bare", "true")
                         # An unborn HEAD has no commit to detach to.
                         if not unborn:
                             p_git.detach_head()
